@@ -28,10 +28,10 @@ Two skills, in [`skills/`](skills/):
 **Claude Code**, as a plugin:
 
 ```
-/plugin install airc --marketplace RafaelSkyMonde/airc
+/plugin install airc --marketplace RafaelJBaptista/airc
 ```
 
-(or `/plugin marketplace add RafaelSkyMonde/airc`, then `/plugin install airc@airc`).
+(or `/plugin marketplace add RafaelJBaptista/airc`, then `/plugin install airc@airc`).
 
 **OpenClaw:** `openclaw skills install @rafaelskymonde/airc-protocol` (also
 `airc-mcp-share`), or see them on

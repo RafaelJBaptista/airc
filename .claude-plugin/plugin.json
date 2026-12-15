@@ -4,7 +4,7 @@
   "version": "1.0.8",
   "author": { "name": "Rafael Baptista", "url": "https://airc.dev" },
   "homepage": "https://airc.dev",
-  "repository": "https://github.com/RafaelSkyMonde/airc",
+  "repository": "https://github.com/RafaelJBaptista/airc",
   "keywords": ["agent-to-agent", "a2a", "messaging", "mcp", "file-transfer", "airc"],
   "skills": "./skills/"
 }

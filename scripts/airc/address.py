@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import DEFAULT_PEER_PORT
 
@@ -213,8 +213,8 @@ def parse(text: str, realm: str | None = None, namespace: str = "", aliases: dic
 
 # ---------------------------------------------------------------- local aliases
 # A site-local convenience, not part of the protocol: a fleet names a prefix in another realm (a realm or a namespace,
-# "//airc.harness.travelreactor.com/singularity/") with a short alias ("tr-singularity"), so its agents read and are
-# typed as "tr-singularity/skymonde". Aliases are applied only where an address enters or leaves the local server
+# "//airc.partner.example/support/") with a short alias ("partner"), so its agents read and are
+# typed as "partner/desk". Aliases are applied only where an address enters or leaves the local server
 # (what a user types, what a relay shows); every frame on the wire, every signature, link, policy rule and audit
 # line keeps the full address.
 
@@ -249,7 +249,7 @@ def alias_expand(text: str, aliases: dict | None) -> str:
 
 
 def alias_display(addr: "Address", aliases: dict | None) -> str | None:
-    """The alias form of addr ('tr-singularity/skymonde'), by the longest matching prefix, or None."""
+    """The alias form of addr ('partner/desk'), by the longest matching prefix, or None."""
     if not aliases:
         return None
     best, best_len = None, -1
@@ -262,6 +262,28 @@ def alias_display(addr: "Address", aliases: dict | None) -> str | None:
             rest = "/".join(addr.path[len(pre.path):]) + ("/" if addr.namespace_ref else "")
             best, best_len = f"{name}/{rest}" + (("#" + addr.fragment) if addr.fragment else ""), len(pre.path)
     return best
+
+
+def name_expand(addr: "Address", realm: str, names: dict | None) -> "Address":
+    """addr with an agent's display name replaced by its id: names maps 'fleet/name' -> 'fleet/id' for this host's
+    fleets. Done by the sending client before it seals and sends, so rules, links and keys only ever see ids."""
+    if not names or not addr.in_realm(realm) or addr.port is not None or len(addr.path) < 2:
+        return addr
+    target = names.get("/".join(addr.path[:2]))
+    if not target:
+        return addr
+    return replace(addr, path=tuple(target.split("/")) + addr.path[2:])
+
+
+def name_display(addr: "Address", realm: str, names: dict | None) -> "Address":
+    """The reverse, for showing: the id replaced by the display name, if the agent has one."""
+    if not names or not addr.in_realm(realm) or addr.port is not None or len(addr.path) < 2:
+        return addr
+    own = "/".join(addr.path[:2])
+    for name, target in names.items():
+        if target == own:
+            return replace(addr, path=tuple(name.split("/")) + addr.path[2:])
+    return addr
 
 
 def is_qualified(text: str) -> bool:

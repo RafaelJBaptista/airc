@@ -6,24 +6,22 @@ An agent is a directory <agents_dir>/<name> whose running Claude Code session
 listens on <name>/channel.sock (co_channel.send). This backend carries what
 `co tell` does today so that routing bare names through AIRC changes nothing:
 
-  - compaction: while the agent's compaction lock is fresh, the message goes to
-    <agent>/queued-messages.jsonl (co-compact-agent drains it after the
-    restart) and the sender is told "queued";
+  - an agent nobody can reach (and that is not to be started, below): the
+    server keeps the message and tries again until its ttl runs out;
   - auto-start: autostart=local (the default, and what co tell does today)
     starts a stopped agent through `co tell` when the sender is in this
     fleet; autostart=all does it for foreign senders too (it spends this
-    fleet's resources on their say-so); autostart=off never does, and the
-    sender gets "failed: endpoint_offline";
+    fleet's resources on their say-so); autostart=off never does;
   - the fleet's own message log (_messages.log, with a body preview), written
     here when a message is DELIVERED, because the body never enters aircd's
-    event log. Not written when a message is queued: the drain after the
-    restart delivers it through this path again and logs it then.
+    event log. Not written for one that waits: it comes through this path
+    again and is logged then.
 
 Phase B: for agents listed in `inbox_agents` (or all agents when the list is
 empty and lasthop=inbox), delivery goes over Claude Code's per-session inbox
 socket instead of channel.sock, confirmed by the session's transcript (see
 backends/inbox.py). An agent with no live session falls back to the paths
-above, so stopped and compacting agents behave as before.
+above, so stopped agents behave as before.
 
 Options: agents_dir, co_dir (where co_channel.py lives), autostart, profile (full | icons | names | off), status (on | off),
 senders (comma-separated tool names allowed as senders besides the agents)
@@ -62,6 +60,8 @@ class Backend:
                 self.co_agents = None
         except ImportError as e:
             raise RuntimeError(f"co backend: co tools not importable from {self.co_dir!r}: {e}")
+        self.co_loaded = time.time()                    # the co code in memory is of this moment (stale_co)
+        self.restart_wanted = ""                        # why the relay should restart itself (relay.py)
         self.agents_dir = agents_dir or os.environ.get("CO_AGENTS_DIR") or self.co_paths.AGENTS_DIR
         # what each agent's public profile says (spec §21): full = name, Mission sentence and icon;
         # icons = the name and icon, no text; names = the name only; off = no profile
@@ -225,16 +225,6 @@ class Backend:
             return []
 
     # --- pieces of co tell, reproduced byte for byte -------------------------
-    def _queue(self, agent: str, sender: str, text: str) -> bool:
-        qpath = os.path.join(self.agents_dir, agent, "queued-messages.jsonl")
-        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "sender": sender, "message": text}
-        try:
-            with open(qpath, "a") as f:
-                f.write(json.dumps(rec) + "\n")
-            return True
-        except OSError:
-            return False
-
     def _log(self, sender: str, agent: str, text: str) -> None:
         if not self.log_enabled:
             return
@@ -250,7 +240,7 @@ class Backend:
     async def deliver(self, agent: str, sender: str, text: str, msg: dict, local: bool = False):
         agent = self.agent_id(agent)                            # a name or former name reaches the agent's id
         loop = asyncio.get_running_loop()
-        if self._uses_inbox(agent) and not self.co_status.is_compacting(agent):
+        if self._uses_inbox(agent):
             status, reason = await self.inbox.deliver(agent, sender, msg, text)
             if status == "delivered":
                 self._log(sender, agent, text)
@@ -258,14 +248,16 @@ class Backend:
             if status == "failed":
                 return "failed", reason
             # "nosession": no live inbox; fall through to the channel/auto-start paths
-        if self.co_status.is_compacting(agent):
-            if self._queue(agent, sender, text):
-                return "queued", f"{agent} is compacting; queued for delivery after restart"
-            return "failed", f"{agent} is compacting and its queue is not writable"
-        ok = await loop.run_in_executor(None, self.co_channel.send, agent, sender, text, 1)
-        if ok:
+        how = await loop.run_in_executor(None, self._hand_over, agent, sender, text)
+        if how == "ok":
             self._log(sender, agent, text)
             return "delivered", ""
+        if how == "unconfirmed":                                # the agent may have it: a second copy would be worse
+            return "failed", f"{agent} did not confirm the message; it may have arrived"
+        stale = self.stale_co()
+        if stale:                                               # also when co tell gets through below: outside senders would not
+            logging.getLogger("airc.relay").error("%s unreachable, and %s", agent, stale)
+            self.restart_wanted = stale
         if self.autostart == "all" or (self.autostart == "local" and local):
             # CO_AIRC_LASTHOP=1: co tell must take its local path (start, queue,
             # channel send) and never hand the target back to airc, or we loop.
@@ -279,4 +271,50 @@ class Backend:
                     self._log(sender, agent, text)      # the last-hop co tell does not log; we do
                 return status, rc.stdout.strip()[:120]
             return "failed", (rc.stderr or rc.stdout).strip()[-200:] or "co tell failed"
+        if how == "unreached":
+            return "unreached", f"{agent} is not running (channel unreachable)"      # nobody took it: relay.py has it kept
         return "failed", f"{agent} is not running (channel unreachable)"
+
+    def _hand_over(self, agent: str, sender: str, text: str) -> str:
+        """One attempt: ok | unreached (nobody took it) | unconfirmed (sent, no answer) | failed (one of those two:
+        a co_channel without try_send can't tell, so such a message is not tried again)."""
+        t = getattr(self.co_channel, "try_send", None)
+        if t is None:
+            return "ok" if self.co_channel.send(agent, sender, text, 1) else "failed"
+        return t(agent, sender, text)
+
+    def on_purpose(self, agent: str) -> bool:
+        """Whether the agent is meant not to run: deactivated, or held while its conversations are edited (co_hold)."""
+        for name, fn in (("co_agents", "deactivated"), ("co_hold", "held")):
+            try:
+                if getattr(importlib.import_module(name), fn)(agent):
+                    return True
+            except Exception:  # noqa: BLE001  (an older co without it)
+                continue
+        return False
+
+    def alarm(self, to: str, text: str) -> None:
+        """Tell an agent of this fleet by a fresh co tell on its local path: the relay may be what is broken."""
+        env = dict(os.environ, CO_SESSION_NAME="airc-relay", CO_AIRC_LASTHOP="1")
+        co_bin = os.path.join(self.co_dir, "co") if self.co_dir else "co"
+        subprocess.run([co_bin, "tell", to, text], env=env, capture_output=True, text=True, timeout=90, check=True)
+
+    CO_STILL = 60                   # seconds the co files must not have changed: an update writes them one by one
+
+    def stale_co(self) -> str:
+        """Why an unreachable agent may be running after all: the co code on disk is newer than the copy this relay
+        loaded, which may look for the agents' sockets in an old place (2026-12-26). Empty when it is not newer, or
+        when an update may still be under way."""
+        now, newer = time.time(), ""
+        for m in (self.co_channel, self.co_paths, self.co_status, self.co_agents):
+            try:
+                t = os.path.getmtime(m.__file__) if m is not None else 0
+            except (OSError, TypeError, AttributeError):
+                continue
+            if self.co_loaded < t <= now:                       # not a date in the future: that would never end
+                if now - t < self.CO_STILL:
+                    return ""
+                newer = newer or os.path.basename(m.__file__)
+        if newer:
+            return f"this relay runs co code from before {newer} changed (it may look in an old place)"
+        return ""

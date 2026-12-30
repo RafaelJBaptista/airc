@@ -145,7 +145,7 @@ default covers same-POP and most same-region races; the tail is accepted,
 because it needs two parties to register one name within the same seconds
 from different regions, and the member check still evicts the loser once the
 store converges.
-A read of a missing key can be cached as "absent" at a POP: skymonde measured
+A read of a missing key can be cached as "absent" at a POP: another app measured
 on stage (BOS, 2026-10-27) that a key looked up just before it is written can
 keep reading absent there for 22-33 s, in about 1 round in 10. Registration
 does not look the name up before inserting it, but the address page of an

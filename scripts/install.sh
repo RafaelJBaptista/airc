@@ -44,6 +44,9 @@ rm -rf /opt/airc/airc.pkg && mv /opt/airc/airc.d.tmp /opt/airc/airc.pkg
 install -d /opt/airc/scripts
 rm -rf /opt/airc/scripts/airc && mv /opt/airc/airc.pkg /opt/airc/scripts/airc
 install -m 755 "$HERE/aircd" "$HERE/airc" /opt/airc/
+# the caller's umask must not matter: aircd and the relays run as other users and have to read the package
+chmod 755 /opt/airc /opt/airc/scripts
+chmod -R u=rwX,go=rX /opt/airc/scripts/airc
 step "config /etc/airc/aircd.json"
 if [ ! -f /etc/airc/aircd.json ]; then
   python3 - "$REALM" $FLEETS > /etc/airc/aircd.json <<'PY'

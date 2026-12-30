@@ -43,6 +43,7 @@ from . import address as A
 from .links import LinkStore, MEDIA_TYPE as LINK_TYPE, parse_duration, ID_RE as LINK_ID_RE, parse_side, side_matches, side_kind, show_side
 from . import passports as P
 from . import e2e as E2E
+from . import names as NM
 from . import profile as PR
 from .passports import PassportStore, MEDIA_TYPE as PASSPORT_TYPE
 from . import signing as S
@@ -206,6 +207,8 @@ class Server:
         self.uid_ns: dict[int, list[str]] = {int(k): (v if isinstance(v, list) else [v])
                                              for k, v in (cfg.get("uid_namespaces") or {}).items()}
         self.known_ns: set[str] = set(cfg.get("namespaces") or []) | {n for v in self.uid_ns.values() for n in v}
+        self._name_pushes: set = set()                 # tasks sending a changed name table (_names_changed)
+        self._name_senders: dict[str, tuple[str, str, str]] = {}   # message id -> (name shown, sender's id, recipient)
         self.trust_client_claims = bool(cfg.get("trust_client_claims", False))
         self.allow_reserved_binds = bool(cfg.get("allow_reserved_binds", False))
         # (redeemer, scope, redemption) -> {"exp", "at", "pins", "token_sha256", "scope"} (§12.5)
@@ -246,6 +249,9 @@ class Server:
             self.closed = {}
         # Local aliases (a site convenience, not protocol): fleet -> {alias: "//realm/ns/"}; see address.alias_expand
         self.aliases_path = os.path.join(self.state_dir, "aliases.json")
+        self.names = NM.Names(cfg.get("names"), os.path.join(self.state_dir, "names.json"))   # display names (names.py)
+        self._names_kept: tuple | None = None          # (what it was built from, good until, the table)
+        self._names_sent: tuple = ({}, {})
         self.aliases: dict[str, dict[str, str]] = {}
         try:
             with open(self.aliases_path) as f:
@@ -266,6 +272,7 @@ class Server:
             pass
         self.events = EventLog(cfg.get("events_log") or os.path.join(self.state_dir, "events.jsonl"),
                                int(cfg.get("events_max_bytes", 50 * 1024 * 1024)))
+        self._load_name_senders()
         # Receipts (spec §6.7): the site's policy for seen/done receipts its endpoints send, applied on egress
         self.receipts_cfg = self._receipts_policy(cfg.get("receipts") or {})
         # messages delivered here that asked for receipts: id -> {"from", "to", "type", "asked"}, bounded (for the hook)
@@ -325,6 +332,10 @@ class Server:
         self.pending: dict[str, asyncio.Future] = {}
         # msg ids we spooled after an ack timeout, still awaiting the late ack
         self._in_flight: set[str] = set()
+        self._flush_locks: dict[str, asyncio.Lock] = {}   # one flush of a namespace at a time
+        self._flush_due: set[str] = set()                 # namespaces whose next flush is about to start
+        self._flushed: dict[str, float] = {}              # namespace -> when its last flush ended
+        self._given_up: list = []                         # (entry, code): senders to be told, see give_up
         self._in_flight_link: dict[str, object] = {}   # msg id -> the link it timed out on (B2)
         self._routing: dict[str, asyncio.Future] = {}   # msg id -> its routing outcome, while it is being routed (B9)
         # msg ids whose late ack arrived: drop them from the spool on flush
@@ -474,9 +485,10 @@ class Server:
             ns = [str(c).lower() for c in claim]
             self.known_ns.update(ns)
         link.namespaces = ns
+        names, held = self._agent_names()                 # before the link is listed: a changed table is pushed to the others
         self.clients.append(link)
-        await link.conn.send({"t": "welcome", "realm": self.realm, "ns": ns, "proto": PROTO, "features": ["keys", "profile", "leases", "bin", "aliases"],
-                              "server": f"aircd/{__version__}", "aliases": self._aliases_for(ns)})
+        await link.conn.send({"t": "welcome", "realm": self.realm, "ns": ns, "proto": PROTO, "features": ["keys", "profile", "leases", "bin", "aliases", "names"],
+                              "server": f"aircd/{__version__}", "aliases": self._aliases_for(ns), "names": names, "names_held": held})
         log.info("client connected %r agent=%s", link, link.agent)
 
     async def _hello_peer(self, link: Link, hello: dict):
@@ -564,6 +576,8 @@ class Server:
                 await link.conn.send(await self._on_keys_frame(link, frame))
             elif t == "profile" and link.kind == "client":
                 await link.conn.send(self._on_profile_frame(link, frame))
+            elif t == "name" and link.kind == "client":
+                await link.conn.send(self._on_name_frame(link, frame))
             elif t == "alias" and link.kind == "client":
                 await link.conn.send(await self._on_alias_frame(link, frame))
             elif t == "subscribe" and link.kind == "client":
@@ -587,6 +601,108 @@ class Server:
         for v in self.uid_ns.values():
             names.update(v)
         return {n.split("/")[0].lower() for n in names}
+
+    def _agent_names(self) -> tuple[dict[str, str], dict[str, str]]:
+        """(names, held) for the agents of this host, from their public profiles; the rules are in names.py. A fleet
+        names only its own agents: profile_publish checks the owner. Kept until a profile, a key, the fleets or the
+        people file change, a hold ends, or a minute passes (so an error is tried again). Never raises."""
+        try:
+            now = time.time()
+            basis = (self.names.stamp(), frozenset(self._local_namespaces()))
+            if self._names_kept is not None and self._names_kept[0] == basis and 0 <= self._names_kept[1] - now <= 60:
+                return self._names_kept[2]
+            table = self._build_agent_names()
+            self._names_kept = (basis, min(now + 60, self.names.next_change(now)), table)
+            self._push_names(table)
+            return table
+        except Exception as e:  # noqa: BLE001  (a convenience must never stop a message or a client)
+            self.names.failed(e)
+            return {}, {}
+
+    def _build_agent_names(self) -> tuple[dict[str, str], dict[str, str]]:
+        ids, named = set(), []
+        for key, rec in self.profiles.items():
+            try:
+                ep = A.parse(key)
+            except A.AddressError:
+                continue
+            if len(ep.path) == 2:
+                ids.add("/".join(ep.path))
+                named.append((ep.path[0], ep.path[1], str(rec.get("name") or "")))
+        for key in self.e2e_keys:                              # an agent with keys but no profile is an id too
+            try:
+                ids.add("/".join(A.parse(key).path[:2]))
+            except A.AddressError:
+                continue
+        return self.names.table(named, {i for i in ids if "/" in i}, set(self._local_namespaces()))
+
+    def _on_name_frame(self, link: Link, frame: dict) -> dict:
+        """Who sent message `id`, as (display name shown, id): so an answer goes to that agent, whoever bears the name
+        now. Only for a message delivered to the asking client's own fleet."""
+        r = self._name_senders.get(str(frame.get("id") or ""))
+        ok = r is not None and self._owns(link, r[2])
+        return {"t": "named", "ok": ok, **({"name": r[0], "id": r[1]} if ok else {})}
+
+    def _note_name_sender(self, mid, frm: str, to: str) -> str | None:
+        """Remember a delivered message whose sender another fleet sees by a display name; returns that name."""
+        names = self._agent_names()[0]
+        if not names:
+            return None
+        try:
+            f, t = A.parse(frm), A.parse(to)
+        except (A.AddressError, TypeError, AttributeError):
+            return None
+        if not f.in_realm(self.realm) or not t.in_realm(self.realm) or len(f.path) < 2 or f.path[0] == t.path[0]:
+            return None
+        own = "/".join(f.path[:2])
+        name = next((n for n, i in names.items() if i == own), None)
+        if name:
+            self._keep_name_sender(mid, name, own, t.key)
+        return name
+
+    NAME_SENDERS_MAX = 20000
+
+    def _keep_name_sender(self, mid, name: str, own: str, to_key: str) -> None:
+        self._name_senders[str(mid)] = (name, own, to_key)
+        while len(self._name_senders) > self.NAME_SENDERS_MAX:
+            self._name_senders.pop(next(iter(self._name_senders)))
+
+    def _load_name_senders(self) -> None:
+        """After a restart: the same, from the event log."""
+        for path in (self.events.path + ".1", self.events.path):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if '"from_name"' not in line:
+                            continue
+                        try:
+                            r = json.loads(line)
+                            own = "/".join(A.parse(r["from"]).path[:2])
+                            self._keep_name_sender(r["id"], str(r["from_name"]), own, A.parse(r["to"]).key)
+                        except (ValueError, KeyError, TypeError, A.AddressError):
+                            continue
+            except OSError:
+                continue
+
+    def _names_changed(self) -> None:
+        """A profile, a key or a channel changed: build the table anew."""
+        self._names_kept = None
+        self._agent_names()
+
+    def _push_names(self, names: tuple) -> None:
+        """Send the table to connected clients that know it, if it differs from what they were last sent."""
+        if names == self._names_sent:
+            return
+        self._names_sent = names
+
+        async def push(link):
+            try:
+                await link.conn.send({"t": "names", "names": names[0], "names_held": names[1]})
+            except (OSError, WireError):
+                pass
+        for link in list(self.clients):
+            if "names" in getattr(link, "features", []) and hasattr(link, "conn"):
+                t = asyncio.ensure_future(push(link)); self._name_pushes.add(t); t.add_done_callback(self._name_pushes.discard)
 
     def _aliases_for(self, namespaces: list[str]) -> dict[str, str]:
         """The alias table of a client's fleet (its first namespace); any alias that now names a local fleet is dropped."""
@@ -803,9 +919,16 @@ class Server:
             key = self._spooled_at.pop(mid, None)
             keep = status == "failed" and frame.get("code") == "link_down"
             if not keep:
-                if key is not None and self.spool.remove(key, mid):
+                e = self.spool.entry(key, mid) if key is not None else None
+                if e is not None:
+                    if status == "failed" and key in self.known_ns:
+                        self.give_up(key, e, str(frame.get("code") or ""))      # it was told "queued"
+                    else:
+                        self.spool.remove(key, mid)
                     if status != "failed":
                         self.spool.mark_seen(mid)   # gone from the inbox now, not at the next retry tick
+                    if key in self.known_ns:
+                        self._spawn(self._flush_namespace(key))     # what lined up behind it goes now
                 else:
                     self._settled[mid] = status
             log.info("late ack for %s: %s%s", mid, status, " (spooled copy kept)" if keep else "")
@@ -844,6 +967,63 @@ class Server:
         if msg["id"] in self._in_flight:
             self.spool.enqueue(key, msg)
             self._spooled_at[msg["id"]] = key
+
+    # What may wait for one of our namespaces, per sender's party: another realm, another fleet of this host, the fleet
+    # itself. Config "waiting" changes a number. An outside realm's messages wait a day at most, whatever their ttl.
+    WAITING = {"realm_messages": 50, "realm_bytes": 20 << 20, "fleet_messages": 500, "fleet_bytes": 50 << 20,
+               "own_messages": 5000, "own_bytes": 200 << 20, "realm_seconds": 86400}
+
+    def _keep(self, msg: dict, to: A.Address, grant: dict | None) -> bool:
+        """Queue msg for a namespace of ours, with a note of what let it in. False when its sender's share is full."""
+        ns, frm = to.path[0], A.parse(msg["from"])
+        kind, party = ("realm", "//" + frm.realm) if not frm.in_realm(self.realm) else \
+            ("own" if frm.path[:1] == (ns,) or frm.is_reserved else "fleet", "" if frm.is_reserved else frm.path[0] if frm.path else "")
+        lim = {**self.WAITING, **{k: v for k, v in (self.cfg.get("waiting") or {}).items() if k in self.WAITING}}
+        n, size = self.spool.share(ns, party)
+        new = len(str(msg.get("body") or "")) + len(msg.get("_bin") or b"")
+        if n and (n >= lim[kind + "_messages"] or size + new > lim[kind + "_bytes"]):
+            log.warning("no room for %r from %r to %r: %d messages, %d bytes of %r wait for %s/ already",
+                        str(msg["id"])[:200], msg["from"][:200], msg["to"][:200], n, size, party, ns)
+            return False
+        meta = {"party": party, "route": str(to), **(grant or {})}
+        if kind == "realm":
+            meta["until"] = time.time() + float(lim["realm_seconds"])
+        self.spool.enqueue(ns, msg, meta)
+        return True
+
+    def _grant(self, frm: A.Address, to: A.Address, by_link) -> dict:
+        """What let a message in, for still_allowed: a link, and whether only an open reply window did."""
+        g: dict = {"link": by_link.group(1)} if by_link else {}
+        if not self.policy.check(frm, to, reply_open=False)[0]:
+            g["reply"] = True
+        return g
+
+    def still_allowed(self, e) -> bool:
+        """Whether a waiting message (spool.Entry) may still be handed over: its link is still active, the rules still
+        let it in, its channel is open. A reply window that was open when it came may have closed since."""
+        try:
+            frm, to = A.parse(e.frm), A.parse(e.meta.get("route") or e.to)
+        except A.AddressError:
+            return False
+        if to.key in self.closed:
+            return False
+        if e.meta.get("server"):                                               # this server's own: a notice, a front door's answer
+            return True
+        lid = e.meta.get("link")
+        if lid:
+            l = self.links.get(lid)
+            if not l or l["state"] != "active" or not self.links._live(l, time.time()):
+                return False
+        return self.policy.check(frm, to, reply_open=bool(e.meta.get("reply")))[0]
+
+    def give_up(self, ns: str, e, code: str) -> None:
+        """Drop a waiting message for good, and tell its sender (one notice for all of a round, _tell_given_up)."""
+        self.spool.remove(ns, e.id)
+        log.warning("given up (%s): id=%r from=%r to=%r", code, e.id[:200], e.frm[:200], e.to[:200])
+        self.events.emit("msg.expired" if code == "expired" else "msg.dropped", id=e.id, **{"from": e.frm, "to": e.to}, code=code, hop="spool")
+        if not self._given_up:
+            asyncio.get_running_loop().call_later(0.5, self._tell_given_up)
+        self._given_up.append((e, code))
 
     def _flushable(self, key: str, m: dict) -> bool:
         """Decide what to do with a spooled message before resending it.
@@ -987,6 +1167,7 @@ class Server:
             hint = "; to ask for permission, send a link offer (spec §11.5)" if not frm.in_realm(self.realm) else ""
             return self._fail(mid, f"not authorized ({why}){hint}", "refused")
         by_link = re.match(r"link (L[0-9a-f]{8})\b", why or "")
+        grant = self._grant(frm, route_to, by_link)
         # --- receipts (spec §6.7): a receipt one of our endpoints sends goes only where the site allows ----
         receipt = None
         if msg.get("type") == RECEIPT_TYPE:
@@ -1011,7 +1192,7 @@ class Server:
             elif to.is_reserved and to.path[-1] in A.WELL_KNOWN and self._client_for(to) is None:
                 a = self._fail(mid, f"{to.name} is not provided by this authority", "no_such_path")
             else:
-                a = await self._deliver_local(msg, route_to)
+                a = await self._deliver_local(msg, route_to, grant)
         else:
             a = await self._deliver_remote(msg, to)
         if a["status"] in ("delivered", "queued"):
@@ -1137,8 +1318,9 @@ class Server:
     def _emit_msg(self, msg: dict, a: dict, origin, frm=None, to=None, kind: str | None = None, hop: str | None = None):
         """hop (§13): client | peer (who handed it to us), local (this server's own), spool (a flush)."""
         hdr = msg.get("hdr") or {}
+        name = self._note_name_sender(msg.get("id"), msg.get("from"), msg.get("to")) if a["status"] in ("delivered", "queued") else None
         self.events.emit(kind or f"msg.{a['status']}",
-                         id=msg.get("id"), **{"from": msg.get("from"), "to": msg.get("to")},
+                         id=msg.get("id"), **{"from": msg.get("from"), "to": msg.get("to")}, from_name=name,
                          status=a.get("status"), code=a.get("code"), reason=a.get("reason") or None,
                          by=a.get("by"), hop=hop or ("client" if origin is not None and origin.kind == "client"
                                                      else "peer" if origin is not None else "local"),
@@ -1151,30 +1333,40 @@ class Server:
         log.info("msg %s failed: %s", mid, reason)
         return wire.ack(mid, "failed", reason, code, by or self.resolver_uri)
 
-    async def _deliver_local(self, msg: dict, to: A.Address) -> dict:
+    async def _deliver_local(self, msg: dict, to: A.Address, grant: dict | None = None) -> dict:
+        """grant: what let the message in (_grant), kept with it if it has to wait."""
+        mid, ns, me = msg["id"], to.path[0], self.resolver_uri
         if to.key in self.closed:                      # a closed channel (§21.4); listening as it clears this
-            return wire.ack(msg["id"], "failed", f"no such channel: {to.local_path} was closed", "path_gone", self.resolver_uri)
+            return wire.ack(mid, "failed", f"no such channel: {to.local_path} was closed", "path_gone", me)
+
+        def wait(why: str) -> dict:
+            if self._keep(msg, to, grant):
+                return wire.ack(mid, "queued", why, "endpoint_offline", me)
+            return wire.ack(mid, "failed", f"{to.local_path} can't be reached, and too much of yours waits already", "endpoint_offline", me)
         link = self._client_for(to)
         if link is not None and link.queue_only:
             # the winning session has nowhere to push (pull, or a push session without its WebSocket):
             # the message waits, and that session's /inbox returns it
-            self.spool.enqueue(to.path[0], msg)
-            return wire.ack(msg["id"], "queued", f"{to.local_path} is not connected; queued", "endpoint_offline",
-                            self.resolver_uri)
+            return wait(f"{to.local_path} is not connected; queued")
         if link is not None:
+            if self.spool.waits(ns, msg["to"], msg["from"]):
+                self._spawn(self._flush_namespace(ns))       # an earlier one of this sender still waits: keep the order
+                return wait(f"earlier messages for {to.local_path} still wait; queued behind them")
             self.stats["out"] += 1
             a = await self._forward_and_wait(link, msg)
             if a["status"] == "failed" and a.get("code") == "link_down":
-                # client vanished mid-flight: queue for its return (§6.4: nothing bound now)
-                self.spool.enqueue(to.path[0], msg)
-                return wire.ack(msg["id"], "queued", "endpoint disconnected; queued", "endpoint_offline", self.resolver_uri)
-            self._spool_timed_out(to.path[0], msg, a)
+                # the client vanished mid-flight (§6.4), or a relay could not reach its agent: keep it and try again
+                return wait(f"{to.local_path} can't be reached now; kept, and tried again until it expires")
+            if mid in self._in_flight:                       # no ack in time: kept until a late one settles it
+                if self._keep(msg, to, grant):
+                    self._spooled_at[mid] = ns
+                else:
+                    self._in_flight.discard(mid); self._in_flight_link.pop(mid, None); self.pending.pop(mid, None)
+                    return wire.ack(mid, "failed", f"{to.local_path} did not answer in time; it may have arrived", "no_ack", me)
             return a
-        if to.path[0] in self.known_ns:
-            self.spool.enqueue(to.path[0], msg)
-            return wire.ack(msg["id"], "queued", f"no resolver bound for {to.local_path}; queued",
-                            "endpoint_offline", self.resolver_uri)
-        return wire.ack(msg["id"], "failed", f"no such path {to.local_path}", "no_such_path", self.resolver_uri)
+        if ns in self.known_ns:
+            return wait(f"no resolver bound for {to.local_path}; queued")
+        return wire.ack(mid, "failed", f"no such path {to.local_path}", "no_such_path", me)
 
     async def _deliver_remote(self, msg: dict, to: A.Address) -> dict:
         via = list(msg.get("via") or [])
@@ -1286,25 +1478,113 @@ class Server:
             await link.conn.close()
 
     # ------------------------------------------------------------- the spool
+    FLUSH_EVERY = 2.0               # seconds between two flushes of a namespace, however many messages come in
+
     async def _flush_namespace(self, ns: str):
-        msgs = self.spool.drain(ns)
-        for m in msgs:
-            if not self._flushable(ns, m):
-                continue
+        """Send what waits for a namespace of ours, oldest first. A message stays in its queue until its hand-over is
+        settled, so newer ones of its sender line up behind it (_deliver_local) and a crash loses nothing."""
+        if ns in self._flush_due or not self.spool.pending(ns):
+            return                                              # one is about to start anyway, or there is nothing
+        self._flush_due.add(ns)
+        try:
+            pause = self._flushed.get(ns, -1e9) + self.FLUSH_EVERY - time.monotonic()
+            if pause > 0:
+                await asyncio.sleep(pause)
+            async with self._flush_locks.setdefault(ns, asyncio.Lock()):
+                self._flush_due.discard(ns)
+                try:
+                    for e in [e for e in self.spool.entries(ns) if e.until < time.time()]:
+                        self.give_up(ns, e, "expired")
+                    todo: dict[str, list] = {}
+                    for e in self.spool.entries(ns):
+                        todo.setdefault(e.to, []).append(e)
+                    gate = asyncio.Semaphore(16)                # agents served at a time: one that hangs holds up only itself
+                    await asyncio.gather(*(self._flush_endpoint(ns, to, es, gate) for to, es in todo.items()))
+                finally:
+                    self._flushed[ns] = time.monotonic()
+        finally:
+            self._flush_due.discard(ns)
+
+    async def _flush_endpoint(self, ns: str, addr: str, entries: list, gate: asyncio.Semaphore) -> None:
+        """What waits for one addressee. A sender's messages keep their order; one sender's never hold up another's."""
+        stuck: set[str] = set()                                 # senders whose oldest is not settled: the rest waits behind it
+        try:
+            to = A.parse(addr)
+        except A.AddressError:
+            for e in entries:
+                self.spool.remove(ns, e.id)
+            return
+        async with gate:
+            for e in entries:
+                mid = e.id
+                if e.frm in stuck or self.spool.entry(ns, mid) is not e:
+                    continue
+                if mid in self._settled:                        # a late ack settled it: delivered or failed already
+                    log.info("dropping spooled %s: settled %s", mid, self._settled.pop(mid))
+                    self._spooled_at.pop(mid, None)
+                    self.spool.remove(ns, mid)
+                    continue
+                if mid in self._in_flight:                      # still being handed over: no second copy, and no overtaking
+                    stuck.add(e.frm)
+                    continue
+                link = self._client_for(to)
+                if link is None or link.queue_only:             # nobody to push to: it waits for a read
+                    return
+                if not self.still_allowed(e):
+                    self.give_up(ns, e, "refused")
+                    continue
+                m = self.spool.get(ns, mid)
+                if m is None:
+                    self.spool.remove(ns, mid)
+                    continue
+                a = await self._forward_and_wait(link, m)
+                if a["status"] == "failed" and a.get("code") == "link_down":
+                    stuck.add(e.frm)                            # not reached (or the link went): it stays
+                    continue
+                if mid in self._in_flight:                      # no ack yet: it stays until a late one settles it
+                    self._spooled_at[mid] = ns
+                    return                                      # the agent hangs: the others' turn comes in the next round
+                self._spooled_at.pop(mid, None)
+                log.info("flushed %s -> %s : %s", m["from"], m["to"], a["status"])
+                self._emit_msg(m, a, None, kind="msg.flushed", hop="spool")
+                if a["status"] == "failed":
+                    self.give_up(ns, e, str(a.get("code") or ""))
+                else:
+                    self.spool.remove(ns, mid)
+
+    # Why a queued message was given up, in our words. The ack's own reason is another process's text: a notice from our
+    # server never carries it.
+    GIVEN_UP = {"expired": "it expired while it waited", "refused": "it is not allowed, or no longer", "no_such_path": "there is no such agent",
+                "path_gone": "that channel was closed", "bin_unsupported": "the agent can't receive files",
+                "e2e_decrypt": "it could not be decrypted", "e2e_no_key": "it could not be decrypted", "e2e_sender": "its encryption did not verify"}
+
+    def _tell_given_up(self) -> None:
+        """One notice per sender and addressee for messages that were acked queued and will not be delivered, from our
+        _resolver. Best effort: another realm may refuse it. Notices, receipts and control messages cause none."""
+        given_up, self._given_up = self._given_up, []
+        groups: dict[tuple[str, str], list] = {}
+        for e, code in given_up:
             try:
-                to = A.parse(m["to"])
+                frm = A.parse(e.frm)
             except A.AddressError:
                 continue
-            link = self._client_for(to)
-            if link is None or link.queue_only:                 # nobody to push to: it waits for a read
-                self.spool.enqueue(ns, m)
-                continue
-            a = await self._forward_and_wait(link, m)
-            if a["status"] == "failed" and a.get("code") == "link_down":
-                self.spool.enqueue(ns, m)
-            self._spool_timed_out(ns, m, a)
-            log.info("flushed %s -> %s : %s", m["from"], m["to"], a["status"])
-            self._emit_msg(m, a, None, kind="msg.flushed", hop="spool")
+            if not frm.is_reserved and e.type not in (RECEIPT_TYPE, LINK_TYPE, PASSPORT_TYPE):
+                groups.setdefault((str(frm), e.to), []).append((e, code))
+
+        async def tell(note, to):
+            try:
+                a = await (self._deliver_local(note, to, {"server": True}) if to.in_realm(self.realm) else self._deliver_remote(note, to))
+                if a["status"] == "failed":
+                    log.info("notice of a message given up, to %s: %s", to, a.get("reason"))
+            except Exception:  # noqa: BLE001
+                log.exception("notice of a message given up, to %s", to)
+        for (frm, to), es in groups.items():
+            ids = ", ".join(f"{wire.clean(e.id, 64)} (sent {time.strftime('%Y-%m-%d %H:%M', time.gmtime(e.ts))} UTC)" for e, _ in es[:10])
+            why = "; ".join(sorted({self.GIVEN_UP.get(code, "the agent did not take it") for _, code in es}))
+            text = (f"[airc: NOT delivered to {wire.clean(to, 200)}: {len(es)} message(s) of yours that had been queued: {ids}"
+                    + (f" and {len(es) - 10} more" if len(es) > 10 else "") + f". Reason: {why}. Send again if it still matters.]")
+            note = wire.new_msg(f"airc://{self.realm}/_resolver", frm, text, re_id=es[0][0].id if len(es) == 1 else None)
+            self._spawn(tell(note, A.parse(frm)))
 
     async def _flush_realm(self, realm: str):
         msgs = self.spool.drain(realm)
@@ -1333,7 +1613,7 @@ class Server:
                     if "." in key and key not in self.known_ns:
                         await self._flush_realm(key)
                     else:
-                        await self._flush_namespace(key)
+                        self._spawn(self._flush_namespace(key))
                 now = time.time()
                 for realm, links in list(self.peers.items()):
                     for l in links:
@@ -1436,7 +1716,7 @@ class Server:
     async def _send_own(self, msg: dict, to: A.Address):
         """Deliver a message this server originates (local or remote), logging failures."""
         try:
-            a = await (self._deliver_local(msg, to) if to.in_realm(self.realm) and to.port is None
+            a = await (self._deliver_local(msg, to, {"server": True}) if to.in_realm(self.realm) and to.port is None
                        else self._deliver_remote(msg, to))
             if a["status"] == "failed":
                 log.info("server message %s to %s not delivered: %s", msg["id"], to, a.get("reason"))
@@ -1475,6 +1755,7 @@ class Server:
         if cur and int(cur.get("ts", 0)) > int(record.get("ts", 0)):
             return False, "an newer record is already published"
         self.e2e_keys[ep.key] = record
+        self._names_kept = None                           # a new id may refuse a name (names.py)
         self.channel_reopen(ep.key)                     # publishing for a closed channel opens it again
         self._e2e_save()
         self.events.emit("e2e.publish", endpoint=ep.key, ifp=E2E.fingerprint(record["ik"]))
@@ -1524,15 +1805,16 @@ class Server:
         for l in self.clients:
             if pattern in l.binds:
                 l.binds = [b for b in l.binds if b != pattern]
-        for m in self.spool.peek(addr.path[0], 10000):
+        for e in self.spool.entries(addr.path[0]):
             try:
-                if A.parse(m["to"]).key == key:
-                    self.spool.remove(addr.path[0], m["id"])
-            except (A.AddressError, KeyError):
+                if A.parse(e.to).key == key:
+                    self.spool.remove(addr.path[0], e.id)
+            except A.AddressError:
                 continue
         self.closed[key] = time.time()
         self._save_json(self.closed_path, self.closed)
         self.events.emit("channel.close", endpoint=key)
+        self._names_changed()
 
     def channel_reopen(self, key: str) -> None:
         if self.closed.pop(key, None) is not None:
@@ -1561,6 +1843,7 @@ class Server:
                     json.dump(self.profiles, f, ensure_ascii=False)
                 os.replace(tmp, self.profiles_path)
                 self.events.emit("profile.delete", endpoint=ep.key)
+                self._names_changed()
             return True, "deleted"
         ok, why = PR.validate(record)
         if not ok:
@@ -1583,6 +1866,7 @@ class Server:
             json.dump(self.profiles, f, ensure_ascii=False)
         os.replace(tmp, self.profiles_path)
         self.events.emit("profile.publish", endpoint=ep.key)
+        self._names_changed()
         return True, ""
 
     def profile_get(self, endpoint: str) -> dict | None:
@@ -2376,7 +2660,7 @@ class Server:
 
     async def _notify_endpoint(self, note: dict, to: A.Address):
         try:
-            a = await self._deliver_local(note, to)
+            a = await self._deliver_local(note, to, {"server": True})
             if a["status"] == "failed":
                 log.info("link notice to %s not delivered: %s", to, a.get("reason"))
         except Exception:

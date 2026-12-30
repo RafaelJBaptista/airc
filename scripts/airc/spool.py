@@ -2,12 +2,11 @@
 # Licensed under the AIRC Public Preview License 1.0 (https://airc.dev/license), ends 2027-05-01; see LICENSE.
 """Store-and-forward spool and duplicate suppression.
 
-Layout: <dir>/queue/<urlquoted destination key>.jsonl  — one msg frame per line.
-A destination key is either a realm ("example.com", messages waiting for a
-peer link) or a local path ("carol/analyst", messages waiting for a client to
-bind that name). Expired messages are dropped when the queue is read.
-
-A message's binary section (spec §22) is kept beside it in <dir>/bin/<hash of its id>.
+Layout: <dir>/queue/<urlquoted destination key>.d/<number>.json, one file per message, in the order they came:
+{"m": the msg frame, "q": what the server noted when it queued it}; a binary section (spec §22) lies beside it as
+<number>.bin. A destination key is either a realm ("example.com", messages waiting for a peer link) or a namespace
+("carol", messages waiting for a client to bind the name). What waits is also kept as a small index in memory, built
+once at start, so counting, looking for the next message and expiring read no files.
 
 Dedupe: <dir>/seen.jsonl holds "id ts" lines; ids older than seen_keep (the
 server's max_ttl plus its allowed clock skew, 8 days by default, §7.3 and §9.3)
@@ -18,11 +17,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import time
 import urllib.parse
 
-from .wire import expired, strip
+from .wire import DEFAULT_TTL, strip
+
+log = logging.getLogger("aircd")
+
+
+class Entry:
+    """A waiting message, without its content."""
+    __slots__ = ("id", "to", "frm", "type", "ts", "party", "size", "until", "meta", "path")
+
+    def __init__(self, m: dict, meta: dict, size: int, path: str):
+        self.id, self.to, self.frm, self.type = str(m.get("id")), str(m.get("to")), str(m.get("from")), m.get("type")
+        self.ts = float(m.get("ts", 0) or 0)
+        self.party = str(meta.get("party") or "")       # whose share it counts against (server.py)
+        self.until = self.ts + int(m.get("ttl", DEFAULT_TTL))
+        if isinstance(meta.get("until"), (int, float)):
+            self.until = min(self.until, meta["until"])
+        self.meta, self.size, self.path = meta, size, path
 
 
 class Spool:
@@ -30,10 +46,14 @@ class Spool:
         self.dir = directory
         self.seen_keep = float(seen_keep)
         os.makedirs(os.path.join(directory, "queue"), exist_ok=True)
-        os.makedirs(os.path.join(directory, "bin"), exist_ok=True)
         self._seen: dict[str, float] = {}
         self._seen_path = os.path.join(directory, "seen.jsonl")
         self._load_seen()
+        self._queues: dict[str, dict[str, Entry]] = {}   # key -> id -> entry, in order
+        self._shares: dict[tuple[str, str], list] = {}   # (key, party) -> [messages, bytes]
+        self._pairs: dict[tuple[str, str, str], int] = {}   # (key, to, from) -> messages
+        self._last = 0
+        self._load_queues()
 
     # --- dedupe -----------------------------------------------------------
     def _load_seen(self):
@@ -72,127 +92,160 @@ class Spool:
             self._compact_seen()
 
     # --- queues -------------------------------------------------------------
-    def _qpath(self, key: str) -> str:
-        return os.path.join(self.dir, "queue", urllib.parse.quote(key.lower(), safe="") + ".jsonl")
+    def _qdir(self, key: str) -> str:
+        return os.path.join(self.dir, "queue", urllib.parse.quote(key.lower(), safe="") + ".d")
 
-    def _bpath(self, msg_id: str) -> str:
-        return os.path.join(self.dir, "bin", hashlib.sha256(str(msg_id).encode()).hexdigest()[:32])
+    def _load_queues(self) -> None:
+        base = os.path.join(self.dir, "queue")
+        for name in sorted(os.listdir(base)):
+            if name.endswith(".d"):
+                key, d = urllib.parse.unquote(name[:-2]), os.path.join(base, name)
+                for fn in sorted(os.listdir(d)):
+                    path = os.path.join(d, fn)
+                    if not fn.endswith(".json"):
+                        if fn.endswith(".tmp") or not os.path.exists(path[:-4] + ".json"):
+                            os.remove(path)               # left by a crash
+                        continue
+                    try:
+                        with open(path, encoding="utf-8") as f:
+                            rec = json.load(f)
+                        m, meta = rec["m"], rec.get("q") or {}
+                        size = os.path.getsize(path)
+                        if "bin" in m:
+                            size += os.path.getsize(path[:-5] + ".bin")
+                        self._add(key, Entry(m, meta, size, path[:-5]))
+                        self._last = max(self._last, int(fn[:-5]))
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                        log.error("a waiting message can't be read, left where it is: %s: %r", path, e)
+        for name in sorted(os.listdir(base)):             # up to 0.13.5: one file per queue, sections in <dir>/bin
+            if name.endswith(".jsonl"):
+                old = os.path.join(base, name)
+                with open(old, encoding="utf-8") as f:
+                    for line in f:
+                        try:
+                            m = json.loads(line)
+                            if "bin" in m:
+                                with open(os.path.join(self.dir, "bin", hashlib.sha256(str(m["id"]).encode()).hexdigest()[:32]), "rb") as b:
+                                    m["_bin"] = b.read()
+                            self.enqueue(urllib.parse.unquote(name[:-6]), m)
+                        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                            log.error("a waiting message of %s can't be taken over: %r", old, e)
+                os.replace(old, old + ".old")
 
-    def bin(self, msg_id: str) -> bytes | None:
-        """A queued message's binary section."""
+    def _add(self, key: str, e: Entry) -> None:
+        self._queues.setdefault(key.lower(), {})[e.id] = e
+        s = self._shares.setdefault((key.lower(), e.party), [0, 0])
+        s[0] += 1; s[1] += e.size
+        pair = (key.lower(), e.to, e.frm)
+        self._pairs[pair] = self._pairs.get(pair, 0) + 1
+
+    def share(self, key: str, party: str) -> tuple[int, int]:
+        """(messages, bytes) of one party that wait under key."""
+        return tuple(self._shares.get((key.lower(), party), (0, 0)))
+
+    def waits(self, key: str, to: str, frm: str) -> bool:
+        """Whether an earlier message of this sender to this addressee waits."""
+        return (key.lower(), to, frm) in self._pairs
+
+    def entries(self, key: str) -> list[Entry]:
+        """What waits under key, oldest first. Reads no files; may hold expired ones (expire drops them)."""
+        return list(self._queues.get(key.lower(), {}).values())
+
+    def entry(self, key: str, msg_id: str) -> Entry | None:
+        return self._queues.get(key.lower(), {}).get(msg_id)
+
+    def enqueue(self, key: str, msg: dict, meta: dict | None = None) -> None:
+        self.remove(key, str(msg["id"]))
+        d = self._qdir(key)
+        os.makedirs(d, exist_ok=True)
+        self._last = max(self._last + 1, time.time_ns() // 1000)
+        path = os.path.join(d, f"{self._last:020d}")
+        size = 0
+        if "_bin" in msg:
+            with open(path + ".bin", "wb") as f:
+                f.write(msg["_bin"])
+            size = len(msg["_bin"])
+        data = json.dumps({"m": strip(msg), "q": meta or {}}, separators=(",", ":")).encode()
+        with open(path + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(path + ".tmp", path + ".json")
+        self._add(key, Entry(msg, meta or {}, size + len(data), path))
+
+    def get(self, key: str, msg_id: str, section: bool = True) -> dict | None:
+        """A waiting message, with its binary section unless section is False; None if it is not there."""
+        e = self.entry(key, msg_id)
+        if e is None:
+            return None
         try:
-            with open(self._bpath(msg_id), "rb") as f:
-                return f.read()
-        except OSError:
+            with open(e.path + ".json", encoding="utf-8") as f:
+                m = json.load(f)["m"]
+            if section and "bin" in m:
+                with open(e.path + ".bin", "rb") as f:
+                    m["_bin"] = f.read()
+            return m
+        except (OSError, ValueError, KeyError, TypeError) as x:
+            log.error("a waiting message can't be read: %s: %r", e.path, x)
             return None
 
-    def _drop_bin(self, msg_id: str) -> None:
-        try:
-            os.remove(self._bpath(msg_id))
-        except OSError:
-            pass
+    def remove(self, key: str, msg_id: str) -> bool:
+        """Drop one message from a queue by id. Returns True if it was there."""
+        q = self._queues.get(key.lower())
+        e = q.pop(msg_id, None) if q else None
+        if e is None:
+            return False
+        s = self._shares[(key.lower(), e.party)]
+        s[0] -= 1; s[1] -= e.size
+        if s[0] <= 0:
+            del self._shares[(key.lower(), e.party)]
+        pair = (key.lower(), e.to, e.frm)
+        self._pairs[pair] -= 1
+        if not self._pairs[pair]:
+            del self._pairs[pair]
+        if not q:
+            del self._queues[key.lower()]
+        for ext in (".json", ".bin"):                      # the message first: a section alone is swept up at start
+            try:
+                os.remove(e.path + ext)
+            except OSError:
+                pass
+        return True
 
-    def enqueue(self, key: str, msg: dict) -> None:
-        if "_bin" in msg:
-            tmp = self._bpath(msg["id"]) + ".tmp"
-            with open(tmp, "wb") as f:
-                f.write(msg["_bin"])
-            os.replace(tmp, self._bpath(msg["id"]))
-        with open(self._qpath(key), "a") as f:
-            f.write(json.dumps(strip(msg), separators=(",", ":")) + "\n")
+    def expire(self, key: str, now: float | None = None) -> list[Entry]:
+        """Drop the messages of a queue whose time ran out while they waited; returns their entries."""
+        now = time.time() if now is None else now
+        gone = [e for e in self.entries(key) if e.until < now]
+        for e in gone:
+            self.remove(key, e.id)
+        return gone
 
     def drain(self, key: str) -> list[dict]:
         """Remove and return all live messages queued for key."""
-        p = self._qpath(key)
-        try:
-            with open(p) as f:
-                lines = f.readlines()
-        except OSError:
-            return []
-        try:
-            os.remove(p)
-        except OSError:
-            pass
+        self.expire(key)
         out = []
-        for line in lines:
-            try:
-                m = json.loads(line)
-            except ValueError:
-                continue
-            if "bin" in m:                             # its section travels with it; requeueing writes it back
-                data = self.bin(m.get("id", ""))
-                self._drop_bin(m.get("id", ""))
-                if data is None:
-                    continue
-                m["_bin"] = data
-            if not expired(m):
+        for e in self.entries(key):
+            m = self.get(key, e.id)
+            self.remove(key, e.id)
+            if m is not None:
                 out.append(m)
         return out
 
     def peek(self, key: str, limit: int = 50) -> list[dict]:
-        """Live messages queued for key, oldest first, left in place."""
-        try:
-            with open(self._qpath(key)) as f:
-                lines = f.readlines()
-        except OSError:
-            return []
-        out = []
-        for line in lines:
-            try:
-                m = json.loads(line)
-            except ValueError:
-                continue
-            if not expired(m):
-                out.append(m)
+        """Live messages queued for key, oldest first, left in place, without their binary sections."""
+        now, out = time.time(), []
+        for e in self.entries(key):
             if len(out) >= limit:
                 break
+            m = self.get(key, e.id, section=False) if e.until >= now else None
+            if m is not None:
+                out.append(m)
         return out
-
-    def remove(self, key: str, msg_id: str) -> bool:
-        """Drop one message from a queue by id. Returns True if it was there."""
-        p = self._qpath(key)
-        try:
-            with open(p) as f:
-                lines = f.readlines()
-        except OSError:
-            return False
-        keep, found = [], False
-        for line in lines:
-            try:
-                if json.loads(line).get("id") == msg_id:
-                    found = True
-                    self._drop_bin(msg_id)
-                    continue
-            except ValueError:
-                pass
-            keep.append(line)
-        if found:
-            if keep:
-                tmp = p + ".tmp"
-                with open(tmp, "w") as f:
-                    f.writelines(keep)
-                os.replace(tmp, p)
-            else:
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-        return found
 
     def requeue(self, key: str, msgs: list[dict]) -> None:
         for m in msgs:
             self.enqueue(key, m)
 
     def pending(self, key: str) -> int:
-        try:
-            with open(self._qpath(key)) as f:
-                return sum(1 for _ in f)
-        except OSError:
-            return 0
+        return len(self._queues.get(key.lower(), {}))
 
     def backlog_keys(self) -> list[str]:
-        try:
-            names = os.listdir(os.path.join(self.dir, "queue"))
-        except OSError:
-            return []
-        return [urllib.parse.unquote(n[:-6]) for n in names if n.endswith(".jsonl")]
+        return list(self._queues)

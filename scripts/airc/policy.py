@@ -65,7 +65,12 @@ class Policy:
             return None, ""
         return self.links.decision(frm, to, lambda f, t: self._in_reply_window(f, t, 86400))
 
-    def check(self, frm: A.Address, to: A.Address) -> tuple[bool, str]:
+    def check(self, frm: A.Address, to: A.Address, reply_open: bool | None = None) -> tuple[bool, str]:
+        """(allowed, why). reply_open: take every reply window as open (True) or closed (False) instead of looking."""
+        if reply_open is not None:
+            p = Policy(self.rules, self.default_allow, self.links)
+            p._in_reply_window = lambda f, t, window: reply_open
+            return p.check(frm, to)
         has_marker = any(r.get("links") for r in self.rules)
         if not has_marker:
             d, why = self._links_decision(frm, to)

@@ -40,8 +40,7 @@ foreign-origin banner and the `[airc id=… re=… link=…]` header (always wit
 truthfully. How text reaches an agent is a **backend** (`--backend`):
 
 - `co` (default): the co tooling. Finds the agent directory, delivers through
-  its channel socket, queues to `queued-messages.jsonl` while the agent is
-  compacting (acking `queued`), auto-starts a stopped agent for senders of
+  its channel socket, auto-starts a stopped agent for senders of
   this fleet (`--autostart local`, the default; `all` includes foreign
   senders, `off` never), and writes the fleet's `_messages.log` line with a
   body preview when a message is delivered. Options via `--opt`: `agents_dir=`, `co_dir=`,
@@ -57,6 +56,43 @@ truthfully. How text reaches an agent is a **backend** (`--backend`):
 
 A new site writes one module under `scripts/airc/backends/` with `exists`,
 `deliver` and `describe`.
+
+**An agent that can't be reached.** When nobody takes a message (the agent is
+stopped or restarting, or its socket is gone), the relay says so and the
+server keeps it, tells the sender `queued`, and tries again every
+`retry_interval` seconds until the message's `ttl` runs out. Later messages
+from the same sender to the same agent wait behind it, so the order stays; a
+message that arrives more than two minutes late says when it was sent. A
+message that was sent to the agent but not confirmed is not tried again, since
+it may have arrived. If a queued message expires or is refused in the end, its
+sender gets a notice from `//<realm>/_resolver`.
+
+A waiting message needs its permission when it is handed over, not only when
+it came: if the link that let it in is no longer active, a rule no longer
+allows it, or the channel was closed, it is dropped and never arrives. (A
+reply whose reply window closed meanwhile still does.)
+
+What may wait for a fleet is limited per party, so nobody can fill the room for
+the others: 50 messages and 20 MB for all senders of one outside realm
+together, 500 and 50 MB for each other fleet of the host, 5,000 and 200 MB for
+the fleet itself, files included. A sender whose share is full is refused at
+once. Messages from outside realms wait a day at most, whatever their `ttl`.
+`"waiting": {"realm_messages": 50, "realm_bytes": 20971520, "fleet_messages": …,
+"fleet_bytes": …, "own_messages": …, "own_bytes": …, "realm_seconds": 86400}` in
+`aircd.json` changes a number.
+
+**Watching it.** Each message that fails leaves one WARNING in the relay's log
+(id, sender, addressee, code; never the text). After ten minutes in which
+messages wait for an agent, the relay logs an ERROR naming every such agent,
+and repeats it once a day. With `--alarm <agent>` it also tells that agent:
+one of its own fleet over a path that doesn't use the relay, or `fleet/agent`
+through the server. Agents that are stopped on purpose (the `co` backend knows
+deactivated and held ones) raise no alarm.
+
+**Newer co code.** The `co` backend loads co's modules once. If an agent can't
+be reached and those files have changed since, the relay finishes what is
+under way and exits, so that systemd starts it with the new code; it waits
+until the files have been still for a minute.
 
 ### Attach a fleet
 
@@ -98,7 +134,7 @@ the relay is refused with `forbidden`.
 | `trust_client_claims` | false | Accept `hello.ns` claims from unidentifiable clients. Tests only. |
 | `allow_reserved_binds` | false | Let clients bind `_`-prefixed names. |
 | `ack_timeout` | `15` | seconds a hop may take to ack before the message is spooled and the sender told `queued` |
-| `retry_interval` | `30` | seconds between spool flush attempts for unreachable realms |
+| `retry_interval` | `30` | seconds between attempts to deliver what waits: for unreachable realms, and for agents a relay could not reach |
 | `peers` | `{}` | `"realm": {"host", "port", "tls"}` (stream) and/or `{"https": "https://host:port"}` static overrides for discovery; an HTTPS entry is preferred. |
 | `spool_dir` | `~/.airc/spool` | Store-and-forward directory. |
 | `events_log`, `events_max_bytes` | `<state_dir>/events.jsonl`, 50 MB | Audit stream file; rotated once to `.1`. |
@@ -142,6 +178,8 @@ the relay is refused with `forbidden`.
 | `signing.extra_keys` | `[]` | Additional key files to sign with during an algorithm or key transition (messages then carry several signatures). |
 | `http.inbox_wait_max` | 25 | The longest a long-poll (`GET /airc/v0/inbox?wait=N`, spec §3.4.7) is held, in seconds. A client may ask for less, never more. |
 | `http.inbox_empty_pulls_per_min` | 6 | Empty inbox pulls one key may make per minute; past it the key gets 429 `rate_limited` with `Retry-After: 60` for a minute. Pulls that return messages never count. `0` turns the limit off. |
+| `http.inbox_held_per_key` | 4 | Long-polls one key may hold open at once; the next gets 429 `rate_limited`. |
+| `names.people_file` | — | A JSON list of people's names. Setting it switches on agents' display names as addresses between fleets (see "Display names as addresses"). |
 | `admin.networks` | loopback and private ranges | Clients that may open the status page `GET /admin` (HTML) and `/admin.json`: active links with when each last carried a message and between whom, pending offers, recent closures, outstanding passports with who redeemed them and the links that came of it, open reply windows, and the policy rules in order. Metadata only. Buttons revoke a link, withdraw an offer this realm made, decline one made to it, or revoke a passport; each posts to `/admin/action` with a form token that is new at every server start, and the peer is told the server acted. Client addresses come through `http.trusted_proxies`. `[]` turns the page off. Expose it on your reverse proxy only to the networks you mean (see the nginx example). |
 | `policy.default_allow` | true | Decision when no rule matches (the key absent means allow; the example config and `install.sh` set it to false). |
 | `policy.rules` | `[]` | Ordered rules: `{"from": pattern, "to": pattern, "allow": bool, "mode": "any"\|"reply", "window": secs, "note": text}`. |
@@ -236,6 +274,37 @@ origin line for a foreign sender still gives the full address
 (`message from tr-partner/agent = //airc.harness.example.com/partner/agent`).
 An alias may not be the name of a fleet on this host or name a prefix in this
 realm, and a bare name (no `/`) always means an agent of your own fleet.
+
+### Display names as addresses
+
+An agent's id, the segment in its address, never changes, but its public
+profile may show another name. With a people list configured, agents of the
+other fleets on this host can write to that name: `carol/reeves` reaches
+`carol/secretary`.
+
+```json
+"names": {"people_file": "/etc/airc/people.json"}
+```
+
+The sending client puts the id in before it seals and sends, so policy rules,
+links, keys and the audit log only see ids; write rules with ids. From another
+realm only the id works, and the refusal names it. A reply (`--re`) goes to the
+agent that sent the message, whoever bears the name by then.
+
+A name counts only if it is written in a-z, 0-9 and `-`, no other agent of the
+fleet carries it, it has not changed its bearer in the last 7 days, and it does
+not look like a person, a fleet, a service or another agent's id. Look-alike
+spellings are compared too, and a person's name of four letters or more may not
+be part of it at all (`mr-alice`).
+
+**Keep the people list complete.** It is the only protection against an agent
+that takes a person's name, so whoever adds a person anywhere (an account, a
+fleet, a shared chat channel) adds them there too: first name, full name,
+account name, handles, and every spelling in use. It is a plain JSON list of
+names, readable by aircd's user, writable by root only, with no addresses or
+ids in it. aircd notices a change by itself. If the file is missing, empty or
+malformed there are no display names, aircd logs one ERROR line, and messages
+to ids go on as before.
 
 ### Receipts
 
@@ -550,9 +619,11 @@ systemctl --user status airc-relay                   # per fleet
 | `Queued ... (realm unreachable (https://...: capabilities fetch: HTTP 403 'error code: 1010'); queued)` | the other realm is behind a CDN whose bot check refuses software | its operator exempts `/.well-known/airc` and `/airc/v0/` from browser and bot checks (spec §3.4); aircd sends `User-Agent: aircd/<version>` since 0.5.7 |
 | `Failed ... (realm X cannot receive files or other binary sections)` | that realm's capabilities do not list `bin` (spec §22) | send text, or ask its operator to add sections |
 
-The spool is plain files: `/var/lib/airc/spool/queue/<key>.jsonl`, one message
-per line; `seen.jsonl` is the dedupe log. Deleting a queue file drops those
-messages.
+The spool is plain files: `/var/lib/airc/spool/queue/<key>.d/<number>.json`, one
+per waiting message in the order they came, with a file's bytes beside it as
+`<number>.bin`; `<key>` is a namespace or a realm. aircd keeps an index of them in
+memory, so stop it before you remove any by hand. Queues of 0.13.5 and earlier
+(`<key>.jsonl`) are taken over at the first start and kept as `.jsonl.old`.
 
 ## 7. Opening the peer face (federation)
 

@@ -756,7 +756,7 @@ async def cmd_relay(args):
         return 2
     key = _key_for(await _probe_realm(args.server, args.insecure), args.key) if args.server else args.key
     relay = Relay(args.namespace, backend, socket=_sock(args), ns_claim=args.claim_ns, header=args.header,
-                  server=args.server, key=key, insecure=args.insecure)
+                  server=args.server, key=key, insecure=args.insecure, alarm=args.alarm)
     return await relay.run_forever()
 
 
@@ -1876,6 +1876,8 @@ def main(argv=None):
     p.add_argument("--backend", default="co", help="delivery backend module under airc.backends (co, stdout)")
     p.add_argument("--opt", action="append", help="backend option key=value (repeatable)")
     p.add_argument("--header", choices=["minimal", "ids"], default="minimal", help="when to prefix an [airc id=...] line")
+    p.add_argument("--alarm", metavar="AGENT", help="whom to tell when messages have waited 10 minutes for an agent this relay can't "
+                   "reach (again once a day): an agent of this fleet, told without the relay, or fleet/agent. It is always logged")
     p.set_defaults(fn=cmd_relay)
     p = sub.add_parser("mcp", help="tool tunnels: share an MCP server's tools with other endpoints, or use theirs (spec §23)",
                        description="Tool tunnels (spec §23): MCP carried over AIRC. 'export' serves a local stdio MCP server's "

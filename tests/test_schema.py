@@ -47,6 +47,7 @@ KNOWN_DEVIATIONS = [
 ]
 # Frame types the reference emits that are no protocol frame (not in the catalogue, not validated).
 NON_PROTOCOL_T = {"admin",            # adminpage.py: the admin page's JSON view
+                  "names", "name", "named",   # a local aircd's display names of its fleets' agents: likewise
                   "alias", "aliased", "aliases",   # a local aircd's fleet aliases (operations.md): a site convenience, never on the wire between realms
                   "x", "nonsense"}    # test_airc.py sends these to provoke the unknown-frame error (§3.2)
 

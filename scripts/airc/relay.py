@@ -32,6 +32,7 @@ import collections
 import time
 import logging
 import os
+import signal
 
 from . import __version__
 from . import address as A
@@ -69,24 +70,42 @@ def own_notice(frm: A.Address, realm: str) -> bool:
     return frm.in_realm(realm) and frm.path == ("_links",)
 
 
+def late_line(ts, now: float | None = None) -> str:
+    """For a message that waited: when it was sent, and how long ago. Empty when it is fresh."""
+    try:
+        ts = float(ts)
+        age = (time.time() if now is None else now) - ts
+        if not LATE <= age < 366 * 86400:
+            return ""
+        m = int(age // 60)
+        ago = f"{m} min" if m < 120 else f"{m // 60} h {m % 60} min" if m < 2880 else f"{m // 1440} days"
+        return f"[airc: this message is late: sent, by the sender's clock, {time.strftime('%Y-%m-%d %H:%M', time.gmtime(ts))} UTC, {ago} ago]"
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
 def render(msg: dict, frm: A.Address, to: A.Address, realm: str, ns: str, header: str = "minimal",
-           hosted: bool = False, aliases: dict | None = None) -> tuple[str, str]:
+           hosted: bool = False, aliases: dict | None = None, names: dict | None = None) -> tuple[str, str]:
     """(sender as the recipient can reply to it, text to inject). With the fleet's local aliases, a sender in
-    another realm is shown by its alias ("tr-singularity/skymonde"); the origin line still gives the full address."""
+    another realm is shown by its alias ("partner/desk"); the origin line still gives the full address."""
     hdr = msg.get("hdr") or {}
-    body = escape_body(msg["body"], keep_first=own_notice(frm, realm))
+    own_resolver = frm.in_realm(realm) and frm.path == ("_resolver",)     # our server: a message of ours was given up
+    body = escape_body(msg["body"], keep_first=own_notice(frm, realm) or own_resolver)
     if frm.in_realm(realm) and frm.path == ("_links",) and hdr.get("airc-peer"):
         # our server's notice about a link: shown, and answerable, as from the other party
         try:
             frm = A.parse(hdr["airc-peer"])
         except A.AddressError:
             pass
-    sender = frm.relative_to(realm, ns, aliases)
+    named = A.name_display(frm, realm, names) if frm.in_realm(realm) and frm.namespace != ns and not hosted else frm
+    sender = named.relative_to(realm, ns, aliases)      # another fleet's agent by its display name; answering it works
     ns_segs = tuple(ns.split("/"))
     agent = to.path[len(ns_segs)]
     subpath = "/".join(to.path[len(ns_segs) + 1:])
     if frm.realm != realm:
         scope = f"another organisation, realm {frm.realm}"
+    elif own_resolver:
+        scope = None
     elif frm.path[:len(ns.split("/"))] == tuple(ns.split("/")):
         scope = None                                   # our own workspace, including its front door (the bare address)
     elif frm.namespace != ns:
@@ -107,10 +126,13 @@ def render(msg: dict, frm: A.Address, to: A.Address, realm: str, ns: str, header
         link_id = None
     lines = []
     if scope:
-        shown = sender if sender == frm.network() or frm.realm == realm else f"{sender} = {frm.network()}"
+        shown = sender if named == frm and (sender == frm.network() or frm.realm == realm) else f"{sender} = {frm.network()}"
         lines.append(BANNER.format(sender=shown, scope=scope))
     if header == "ids" or msg.get("re") or link_id or scope or e2e:
         lines.append("[airc " + " ".join(tags) + "]")
+    late = late_line(msg.get("ts"))
+    if late:
+        lines.append(late)
     if subpath or to.fragment:
         frag = wire.clean(to.fragment, 200) if to.fragment else ""
         lines.append(f"[to {agent}/{subpath}{'#' + frag if frag else ''}]")
@@ -118,13 +140,22 @@ def render(msg: dict, frm: A.Address, to: A.Address, realm: str, ns: str, header
     return sender, "\n".join(lines)
 
 
+LATE = 120                      # a message handed over this many seconds after it was sent says when that was
+ALARM_AFTER = 600               # messages have waited this long for an agent the relay can't reach: tell someone,
+ALARM_AGAIN = 86400             # and again this often while it lasts
+RESTART_MIN_UP = 60             # never restart itself sooner than this after a start
 RELAY_SEEN_MAX = 20000          # message ids remembered for the duplicate check (a few days of a busy fleet)
 
 
 class Relay:
     def __init__(self, namespace: str, backend, *, socket: str, ns_claim=None, header: str = "minimal",
-                 server: str | None = None, key: str | None = None, insecure: bool = False):
+                 server: str | None = None, key: str | None = None, insecure: bool = False, alarm: str | None = None):
         self.server_url = server          # HTTPS binding when set; else the local socket
+        self.alarm_to = alarm             # who is told when messages wait for an agent this relay can't reach
+        self._unreached: dict[str, dict] = {}              # agent -> {"since", "ids", "alarmed"} while it isn't reached
+        self._started = time.monotonic()
+        self._restarting = False
+        self._busy = 0                    # hand-overs under way
         self.key_path = key
         self.insecure = insecure
         self.ns = namespace.lower().strip("/")
@@ -142,7 +173,7 @@ class Relay:
         self._attempt_order: collections.deque = collections.deque()
 
     async def handle(self, m: dict):
-        """One inbound message -> backend -> ack tuple, once per message id.
+        """One inbound message -> backend -> ack tuple, once per sender and message id.
 
         Under host load a hand-off can outlast the server's ack timeout; the server then spools the
         message and resends it while the first hand-off is still running, and every copy used to reach
@@ -152,7 +183,8 @@ class Relay:
         as final, so nothing legitimate resends it."""
         mid = m.get("id")
         if not isinstance(mid, str) or not mid:
-            return await self._handle(m)
+            return self._warn_failed(m, await self._handle(m))
+        mid = (str(m.get("from")), mid)                         # an id counts per sender: nobody can use up another's
         fut = self._attempts.get(mid)
         if fut is not None:
             r = await asyncio.shield(fut)
@@ -165,12 +197,91 @@ class Relay:
         while len(self._attempt_order) > RELAY_SEEN_MAX:
             self._attempts.pop(self._attempt_order.popleft(), None)
         try:
-            r = await self._handle(m)
+            r = self._warn_failed(m, await self._handle(m))
         except BaseException as e:
             self._attempts.pop(mid, None)
             fut.set_exception(e); fut.exception()
             raise
         fut.set_result(r)
+        if isinstance(r, tuple) and r[0] == "failed" and r[2] == "link_down":
+            self._attempts.pop(mid, None)                       # nobody took it: the server keeps it and hands it to us again
+        return r
+
+    def _not_reached(self, agent: str, m: dict) -> bool:
+        """Note a message nobody took; True the first time for this message."""
+        u = self._unreached.setdefault(agent, {"since": time.time(), "ids": set(), "alarmed": 0.0, "last": 0.0})
+        key = (str(m.get("from")), str(m.get("id")))
+        first = key not in u["ids"]
+        if len(u["ids"]) < RELAY_SEEN_MAX:
+            u["ids"].add(key)
+        u["last"] = time.time()
+        self._alarm_if_due()
+        return first
+
+    def _alarm_if_due(self) -> None:
+        """Messages wait: after ALARM_AFTER, and then once in ALARM_AGAIN, one alarm for all agents concerned. Always a line
+        in the log; agents that are stopped on purpose (the backend knows) don't count."""
+        now = time.time()
+        on_purpose = getattr(self.backend, "on_purpose", lambda a: False)
+        for a in [a for a, u in self._unreached.items() if now - u["last"] > ALARM_AFTER]:
+            del self._unreached[a]                             # nothing was tried lately: its messages expired or were taken
+        late = {a: u for a, u in self._unreached.items() if now - u["since"] >= ALARM_AFTER and not on_purpose(a)}
+        if not any(now - u["alarmed"] >= ALARM_AGAIN for u in late.values()):
+            return
+        for u in late.values():
+            u["alarmed"] = now
+        text = (f"[airc-relay of {self.ns}] I can't reach " + "; ".join(
+                    f"{self.ns}/{a} since {time.strftime('%Y-%m-%d %H:%M', time.gmtime(u['since']))} UTC, {len(u['ids'])} message(s) waiting"
+                    for a, u in sorted(late.items())[:20]) + (f"; and {len(late) - 20} more" if len(late) > 20 else "")
+                + ". If they should be running, look at their daemons and at this relay (journalctl --user -u airc-relay). "
+                  "The messages are kept and tried again until they expire.")
+        log.error("%s", text)
+        if self.alarm_to:
+            asyncio.get_running_loop().create_task(self._alarm(text))
+
+    async def _alarm(self, text: str) -> None:
+        """A bare name: an agent of this fleet, told without this relay (backend.alarm). fleet/agent: through the server."""
+        try:
+            if "/" in self.alarm_to:
+                a = await self.client.send(self.alarm_to, text, frm=f"{self.ns}/airc-relay")
+                if a.get("status") == "failed":
+                    raise RuntimeError(a.get("reason"))
+            else:
+                await asyncio.get_running_loop().run_in_executor(None, self.backend.alarm, self.alarm_to, text)
+        except Exception as e:  # noqa: BLE001
+            log.error("the alarm did not reach %s: %r", self.alarm_to, e)
+
+    def _restart_if_stale(self) -> None:
+        """The backend found newer code on disk than it runs: leave, for the service manager to start us again. Not while a
+        message is on its way; what is not acked by then, the server keeps."""
+        why = getattr(self.backend, "restart_wanted", "")
+        if not why or self._restarting or not os.environ.get("INVOCATION_ID"):      # set by systemd: someone restarts us
+            return
+        if time.monotonic() - self._started < RESTART_MIN_UP:
+            return
+        self._restarting = True
+        log.error("restarting: %s", why)
+        self._exit_when_idle()
+
+    def _exit_when_idle(self) -> None:
+        if self._busy:
+            asyncio.get_running_loop().call_later(1.0, self._exit_when_idle)
+        else:
+            asyncio.get_running_loop().call_later(1.0, self._exit)      # the last ack goes out first
+
+    @staticmethod
+    def _exit() -> None:
+        os.kill(os.getpid(), signal.SIGTERM)                    # the ordinary way out: it releases our names
+
+    @staticmethod
+    def _warn_failed(m: dict, r):
+        """A line for every hand-over that failed: 21 messages were lost in two days without one (2026-12-24)."""
+        if isinstance(r, tuple) and r[0] == "failed":
+            q = lambda v: repr(str(v)[:200])               # quoted: these come from the sender. No text, no reason
+            r, again = r[:4], len(r) > 4 and not r[4]
+            if again:
+                return r                                      # tried again, still not reached: one line is enough
+            log.warning("hand-over failed: id=%s from=%s to=%s code=%s", q(m.get("id")), q(m.get("from")), q(m.get("to")), q(r[2]))
         return r
 
     async def _handle(self, m: dict):
@@ -189,6 +300,10 @@ class Relay:
         agent = to.path[len(self.ns_segs)]
         if agent.startswith("_") or not self.backend.exists(agent):
             return ("failed", f"no such path {to.local_path}", "no_such_path", by)
+        aid = getattr(self.backend, "agent_id", lambda a: a)(agent)
+        if aid != agent and not (frm.realm == c.realm and frm.namespace == self.ns):
+            # from outside the fleet only ids arrive: the sender's client replaces a name that counts (names.py)
+            return ("failed", f"{to.local_path} is a name, not an address here; write to {self.ns}/{aid}", "no_such_path", by)
         endpoint = A.parse(f"//{c.realm}/{self.ns}/{agent}").key
         warn = ""
         hdr_in = dict(m.get("hdr") or {})
@@ -222,7 +337,7 @@ class Relay:
             m = dict(m, type="text/plain", body=F.describe(meta, path))
         self._spawn_publish(agent)
         sender, text = render(m, frm, to, c.realm, self.ns, self.header, hosted=bool(self.server_url),
-                              aliases=getattr(c, "aliases", None))
+                              aliases=getattr(c, "aliases", None), names=getattr(c, "names", None))
         text = warn + text
         local = frm.realm == c.realm and frm.namespace == self.ns
         if local and "/" not in sender:
@@ -234,11 +349,23 @@ class Relay:
                 text = (f"[airc: the sender claimed the name {wire.clean(sender, 64)!r}, which is not an agent "
                         f"of this fleet; shown as unknown@{self.ns}]\n") + text
                 sender = f"unknown@{self.ns}"
+        self._busy += 1
         try:
             status, reason = await self.backend.deliver(agent, sender, text, m, local)
         except Exception as e:  # noqa: BLE001
             log.exception("backend failed for %s", to)
-            return ("failed", f"backend error: {e}", "endpoint_offline", by)
+            return ("failed", f"backend error: {e}" if local else "backend error", "endpoint_offline", by)
+        finally:
+            self._busy -= 1
+        self._restart_if_stale()
+        if status == "unreached":
+            first = self._not_reached(agent, m)
+            if self.server_url:                                # a hosted realm takes any failed ack as final
+                return ("failed", reason, "endpoint_offline", by)
+            return ("failed", reason, "link_down", by, first)  # §6.6: not refused, the last hop is down; the server keeps it
+        u = self._unreached.pop(agent, None) if status == "delivered" else None
+        if u:
+            log.warning("%s/%s is reached again; %d message(s) had to wait", self.ns, agent, len(u["ids"]))
         if status == "delivered":
             self.delivered += 1
             self._seen(m, endpoint)

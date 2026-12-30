@@ -2247,7 +2247,7 @@ time.
 | `expired` | failed | ttl passed | the server |
 | `routing_loop` | failed | realm already in `via`, or 8 hops | the server |
 | `no_ack` | queued | next hop silent for 15 s; spooled | the server |
-| `link_down` | failed | the hop's own link to the next hop broke before the message got through; the receiver of this ack spools and retries (§6.6); the reference acts on it when received but does not emit it on the wire | the hop whose link broke |
+| `link_down` | failed | the hop's own link to the next hop broke before the message got through; the receiver of this ack spools and retries (§6.6); the reference acts on it when received; it sends it only on its own host, from a fleet relay whose agent can't be reached, never to another realm | the hop whose link broke |
 | `endpoint_offline` | queued or failed | nothing bound (queued) / agent not running (failed, from a relay) | server or relay |
 | `duplicate` | delivered | id already seen | the server |
 | `pushed` | queued | pushed to the recipient's open WebSocket; the recipient's ack will follow asynchronously | the server |

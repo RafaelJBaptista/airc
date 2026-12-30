@@ -180,6 +180,9 @@ class Client:
         self.features: list[str] = welcome.get("features") or []
         # this fleet's local aliases (address.alias_expand): typed and shown short, never sent short
         self.aliases: dict[str, str] = dict(welcome.get("aliases") or {})
+        # display names of the agents on this host, 'fleet/name' -> 'fleet/id' (address.name_expand): also never sent
+        self.names: dict[str, str] = dict(welcome.get("names") or {})
+        self.names_held: dict[str, str] = dict(welcome.get("names_held") or {})   # changed their bearer lately: nobody's
         self._pending: dict[str, asyncio.Future] = {}
         self._inbox: asyncio.Queue = asyncio.Queue()
         self._events: asyncio.Queue = asyncio.Queue()
@@ -196,7 +199,7 @@ class Client:
             host, _, port = where.rpartition(":")
             r, w = await asyncio.wait_for(asyncio.open_connection(host or "127.0.0.1", int(port), limit=wire.STREAM_LIMIT), timeout)
         conn = Conn(r, w)
-        hello = {"t": "hello", "proto": PROTO, "role": "client", "agent": agent, "features": ["bin", "aliases"]}
+        hello = {"t": "hello", "proto": PROTO, "role": "client", "agent": agent, "features": ["bin", "aliases", "names"]}
         if ns_claim:
             hello["ns"] = ns_claim
         await conn.send(hello)
@@ -250,7 +253,11 @@ class Client:
                 elif t == "aliases":                      # the fleet's table changed (another client of the fleet edited it)
                     if isinstance(f.get("aliases"), dict):
                         self.aliases = dict(f["aliases"])
-                elif t in ("bound", "stats", "pong", "linked", "passported", "subscribed", "keyed", "profiled", "aliased"):
+                elif t == "names":                        # an agent on this host got, changed or lost its name
+                    if isinstance(f.get("names"), dict):
+                        self.names = dict(f["names"])
+                        self.names_held = dict(f.get("names_held") or {})
+                elif t in ("bound", "stats", "pong", "linked", "passported", "subscribed", "keyed", "profiled", "aliased", "named"):
                     await self._stats.put(f)
                 elif t == "error":
                     await self._stats.put(f)
@@ -286,7 +293,9 @@ class Client:
         if frm is None:
             name = os.environ.get("AIRC_AGENT") or os.environ.get("CO_SESSION_NAME") or "unknown"   # never the login name: that is a person
             frm = name
-        to = A.alias_expand(to, self.aliases)          # an alias never reaches the server
+        to, held = await self._target(to, re_id)       # an alias or a display name never reaches the server
+        if held:
+            return wire.ack(wire.new_msg(frm, to, "")["id"], "failed", held, "no_such_path")
         m = wire.new_msg(frm, to, body, mtype=mtype, re_id=re_id, ttl=ttl, hdr=hdr)
         if bin is not None:
             wire.attach_bin(m, bin)
@@ -391,13 +400,42 @@ class Client:
         return r.get("record") if r.get("ok") else None
 
     def absolute(self, addr: str) -> str:
-        return str(A.parse(addr, self.realm, self.namespaces[0] if self.namespaces else "", self.aliases))
+        a = A.parse(addr, self.realm, self.namespaces[0] if self.namespaces else "", self.aliases)
+        return str(A.name_expand(a, self.realm, self.names))
+
+    def _full(self, addr: str) -> str:
+        """addr as typed, unless it uses an alias or an agent's display name: then the full address."""
+        text = A.alias_expand(addr, self.aliases)
+        try:
+            a = A.parse(text, self.realm, self.namespaces[0] if self.namespaces else "")
+        except A.AddressError:
+            return text                                # the server says what is wrong with it
+        b = A.name_expand(a, self.realm, self.names)
+        return text if b == a else str(b)
+
+    async def _target(self, to: str, re_id: str | None) -> tuple[str, str]:
+        """(address to send to, why not to send). An answer (re_id) to a message that was shown under this very name
+        goes to the id that sent it, whoever bears the name now. A name that changed its bearer lately is nobody's."""
+        try:
+            a = A.parse(A.alias_expand(to, self.aliases), self.realm, self.namespaces[0] if self.namespaces else "")
+        except A.AddressError:
+            return to, ""                              # the server says what is wrong with it
+        typed = "/".join(a.path[:2]) if a.in_realm(self.realm) and a.port is None and len(a.path) >= 2 else ""
+        if typed and re_id and "names" in self.features:
+            await self.conn.send({"t": "name", "id": re_id})
+            r = await self._expect("named")
+            if r.get("ok") and r.get("name") == typed:
+                return str(A.name_expand(a, self.realm, {typed: str(r["id"])})), ""
+        if typed in self.names_held:
+            return to, (f"{typed} is a name that passed to another agent less than 7 days ago, so it is no address yet; "
+                        f"it now means {self.names_held[typed]}: write to that if you mean it")
+        return self._full(to), ""
 
     def _expand_aliases(self, fields: dict) -> dict:
-        """Peer addresses typed with an alias go to the server in full (the server never sees aliases)."""
-        if not self.aliases:
+        """Peer addresses typed with an alias or a display name go to the server in full (it never sees either)."""
+        if not self.aliases and not self.names:
             return fields
-        return {k: (A.alias_expand(v, self.aliases) if k in ("peer", "to") and isinstance(v, str) else v) for k, v in fields.items()}
+        return {k: (self._full(v) if k in ("peer", "to") and isinstance(v, str) else v) for k, v in fields.items()}
 
     def display(self, addr: str, namespace: str | None = None) -> str:
         """The short form of an address for people: this fleet's local forms, or an alias for another realm."""
@@ -406,6 +444,8 @@ class Client:
         except A.AddressError:
             return addr
         ns = namespace if namespace is not None else (self.namespaces[0] if self.namespaces else "")
+        if a.namespace != ns:                          # another fleet's agent: by its display name
+            a = A.name_display(a, self.realm, self.names)
         return a.relative_to(self.realm, ns, self.aliases)
 
     async def alias(self, op: str, alias: str | None = None, prefix: str | None = None) -> dict:
@@ -437,6 +477,9 @@ class Client:
         from . import e2e as E2E
         if frm is None:
             frm = os.environ.get("AIRC_AGENT") or os.environ.get("CO_SESSION_NAME") or "unknown"   # never the login name: that is a person
+        to, held = await self._target(to, re_id)
+        if held:
+            return wire.ack(wire.new_msg(self.absolute(frm), self.absolute(to), "")["id"], "failed", held, "no_such_path"), "plain: not sent"
         m = wire.new_msg(self.absolute(frm), self.absolute(to), body, mtype=mtype, re_id=re_id, ttl=ttl, hdr=hdr)
         if bin is not None:
             wire.attach_bin(m, bin)

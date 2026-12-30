@@ -452,6 +452,7 @@ class HttpFace:
         body = await reader.readexactly(length) if length else b""
         return method.upper(), target, headers, body
 
+    INBOX_HELD_PER_KEY = 4          # default for http.inbox_held_per_key: long-polls one key may hold open at once
     INBOX_EMPTY_PULLS_PER_MIN = 6   # default for http.inbox_empty_pulls_per_min; 0 turns the limit off
     INBOX_WAIT_MAX = 25             # default for http.inbox_wait_max: the longest a long-poll is held (§3.4.7)
 
@@ -935,13 +936,22 @@ class HttpFace:
             def queued():
                 out = []
                 for ns in link.namespaces:
-                    for m in srv.spool.peek(ns, mx):
+                    n, now = 0, time.time()
+                    for e in srv.spool.entries(ns):
+                        if n >= mx:
+                            break
                         try:
-                            to = A.parse(m["to"])
+                            to = A.parse(e.to)
                         except A.AddressError:
                             continue
-                        if srv._client_for(to) is link:        # the messages this session's live binds win (§4.3)
-                            out.append(m)
+                        if e.until < now or srv._client_for(to) is not link:   # only what this session's live binds win (§4.3)
+                            continue
+                        if not srv.still_allowed(e):
+                            srv.give_up(ns, e, "refused")
+                            continue
+                        m = srv.spool.get(ns, e.id, section=False)
+                        if m is not None:
+                            out.append(m); n += 1
                 out.sort(key=lambda m: m.get("ts", 0))
                 return out[:mx]
 
@@ -952,12 +962,24 @@ class HttpFace:
                     asked = (q.get("wait") or [""])[0]
                     if asked:
                         hold = max(0, min(hold, int(float(asked))))
-                except ValueError:
+                except (ValueError, OverflowError):            # not a number, or inf: the server's own hold
                     pass
-                end = time.monotonic() + hold
-                while not out and time.monotonic() < end:
-                    await asyncio.sleep(0.2)
-                    out = queued()
+                cap = int((srv.cfg.get("http") or {}).get("inbox_held_per_key", self.INBOX_HELD_PER_KEY))
+                held = self.__dict__.setdefault("_held_pulls", {})
+                if hold and held.get(link.kid, 0) >= cap:      # each held pull reads the spool five times a second
+                    return await self._respond(writer, 429, {"t": "error", "code": "rate_limited", "retry_after": hold,
+                                                             "reason": f"this key already holds {cap} long-polls open"},
+                                               extra={"Retry-After": str(hold)})
+                held[link.kid] = held.get(link.kid, 0) + 1
+                try:
+                    end = time.monotonic() + hold
+                    while not out and time.monotonic() < end:
+                        await asyncio.sleep(0.2)
+                        out = queued()
+                finally:
+                    held[link.kid] -= 1
+                    if held[link.kid] <= 0:
+                        del held[link.kid]
             if not out and self._pull_empty(link.kid):            # past the limit: this pull is refused too
                 held = self._pull_held(link.kid)
                 return await self._respond(writer, 429, {"t": "error", "code": "rate_limited", "retry_after": held,
@@ -974,8 +996,9 @@ class HttpFace:
             if held and held[0] == link.kid:
                 return await self._respond(writer, 200, held[1], "application/octet-stream")
             for ns in link.namespaces:
-                if any(m.get("id") == mid for m in srv.spool.peek(ns, 1000)):
-                    data = srv.spool.bin(mid)
+                e = srv.spool.entry(ns, mid)
+                if e is not None and srv.still_allowed(e):
+                    data = (srv.spool.get(ns, mid) or {}).get("_bin")
                     if data is not None:
                         return await self._respond(writer, 200, data, "application/octet-stream")
             raise HttpError(404, "no such binary section for you", "not_found")
@@ -1033,7 +1056,7 @@ class HttpFace:
                 n += 1
                 continue
             for ns in link.namespaces:               # a pulled message
-                m = next((x for x in srv.spool.peek(ns, 1000) if x.get("id") == mid), None)
+                m = srv.spool.get(ns, mid, section=False)
                 if m and srv.spool.remove(ns, mid):
                     n += 1
                     st = a.get("status", "delivered")

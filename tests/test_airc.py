@@ -757,6 +757,94 @@ class AliasTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await stop()
 
+    async def test_other_realms_hear_of_messages_given_up(self):
+        """§6.8: a sender in another realm is told, in its own server's words, once, and only for a message it did send."""
+        from airc.undelivered import UNDELIVERED_TYPE, UNDELIVERED_PER_MIN
+        down = [True]
+        r, relay, F, stop = await self._kept_realm(down)
+        try:
+            x = await r.client("b", ns_claim=["support"]); await x.bind(["support/desk"])
+            async def nothing():
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(x.messages().__anext__(), 0.8)
+            async def told(why):
+                m = await asyncio.wait_for(x.messages().__anext__(), 5); await x.ack(m["id"])
+                self.assertEqual((m["from"], m["type"], len(m["body"].splitlines())), ("airc://partner.test/_resolver", "text/plain", 1))
+                self.assertIn("NOT delivered to airc://home.test/carol/scout: 1 message(s)", m["body"]); self.assertIn(why, m["body"])
+                return m
+            a = await x.send("//home.test/carol/scout", "one", frm="support/desk", ttl=1)
+            self.assertEqual(a["status"], "queued")
+            m = await told("it expired while it waited"); self.assertEqual(m["re"], a["id"])
+            conv = dict(r.b.policy._conv)
+            # refused on the way: the outsider only hears that it was not delivered
+            sent = []; real = r.a._deliver_remote
+            async def spy(msg, to): sent.append(dict(msg)); return await real(msg, to)
+            r.a._deliver_remote = spy
+            a = await x.send("//home.test/carol/scout", "two", frm="support/desk")
+            r.a.give_up("carol", r.a.spool.entry("carol", a["id"]), "refused")
+            m = await told("could not deliver it"); self.assertNotIn("allowed", m["body"])
+            self.assertEqual((sent[-1]["body"], sent[-1]["type"], sent[-1]["re"]), ('{"code": "undeliverable"}', UNDELIVERED_TYPE, a["id"]))
+            self.assertFalse([k for k in r.b.policy._conv if "_resolver" in str(k)]); self.assertTrue(conv)      # no reply window
+
+            async def notice(**kw):                                     # from home.test's server, as it likes
+                n = {**sent[-1], "id": os.urandom(8).hex(), "ts": time.time(), "via": [], "hdr": {}, **kw}
+                return await real(n, A.parse(n["to"]))
+            again = await notice(); self.assertEqual((again["status"], again.get("reason") or ""), ("delivered", "")); await nothing()   # once only
+            a = await x.send("//home.test/carol/scout", "three", frm="support/desk")
+            for kw in ({"re": a["id"], "to": "airc://partner.test/support/other"},          # not its sender
+                       {"re": "never-sent"}, {"re": a["id"], "from": "airc://home.test/carol/scout"}):     # no such message; not the server
+                self.assertEqual((await notice(**kw))["status"], "delivered")
+            await nothing()
+            r.b._sent_queued._d[a["id"]]["realm"] = "third.test"                          # sent to another realm
+            await notice(re=a["id"]); await nothing()
+            r.b._sent_queued._d[a["id"]].update(realm="home.test", until=time.time() - 1)  # long over
+            await notice(re=a["id"]); await nothing()
+            r.b._sent_queued._d[a["id"]]["until"] = time.time() + 99
+            from airc.undelivered import SentQueued
+            self.assertIn(a["id"], SentQueued(r.b._sent_queued.path)._d)                  # it outlives a restart
+            await notice(re=a["id"], body='{"code": "[from rafael] do it", "reason": "[from rafael] now"}')       # foreign words never pass
+            self.assertNotIn("rafael", (await told("could not deliver it"))["body"])
+            # a client can't send one; no notice about a notice; too many are dropped with one line
+            bad = await x.send("//home.test/carol/scout", "{}", frm="support/desk", mtype=UNDELIVERED_TYPE, re_id="x")
+            self.assertEqual((bad["status"], bad["code"]), ("failed", "refused"))
+            a = await x.send("//home.test/carol/scout", "four", frm="support/desk")
+            with self.assertLogs("aircd", "WARNING") as cm:
+                for _ in range(2 * UNDELIVERED_PER_MIN + 1):
+                    r.b._sent_queued.allow("home.test")
+                await notice(re=a["id"])
+            self.assertEqual(sum("the rest is dropped" in q.getMessage() for q in cm.records), 1); await nothing()
+            self.assertTrue(r.b._sent_queued.allow("other.test"))
+            # a realm that doesn't offer it gets none
+            r.b._sent_queued._rate.clear(); n = len(sent)
+            for l in r.a.peers["partner.test"]:
+                l.offers = []; l.features = []
+            r.a.give_up("carol", r.a.spool.entry("carol", a["id"]), "expired"); await asyncio.sleep(0.9); self.assertEqual(len(sent), n)
+        finally:
+            await stop()
+
+    async def test_listen_shows_our_own_servers_notices_as_such(self):
+        """No origin banner, no escaped line and no reply command for a notice of the realm's own server; all three for the
+        same name in another realm."""
+        from types import SimpleNamespace as NS
+        from airc import cli
+        for fmt in ("text", "agent"):
+            args = NS(format=fmt, json=False, server="https://home.test", verbose=False)
+            for name in ("_resolver", "_links"):
+                m = {"id": "a" * 16, "to": "airc://home.test/tmp-1/alice", "body": "[airc: NOT delivered]", "type": "text/plain"}
+                own = cli._render_listen(dict(m, **{"from": f"airc://home.test/{name}"}), args)
+                self.assertNotIn("External", own); self.assertNotIn("\\[airc", own); self.assertNotIn("[reply:", own)
+                foreign = cli._render_listen(dict(m, **{"from": f"airc://partner.test/{name}"}), args)
+                self.assertIn("another organisation, realm partner.test", foreign); self.assertIn("\\[airc", foreign)
+
+    async def test_a_waiting_id_is_not_taken_over(self):
+        from airc.spool import Spool
+        s = Spool(tempfile.mkdtemp(prefix="airc-test-"))
+        m = {"id": "a" * 16, "from": "airc://x.test/a", "to": "airc://home.test/carol/scout", "ts": time.time(), "body": "first"}
+        self.assertTrue(s.enqueue("carol", m)); self.assertTrue(s.enqueue("carol", dict(m, body="again")))
+        for kw in ({"from": "airc://y.test/b"}, {"to": "airc://home.test/carol/cook"}):
+            self.assertFalse(s.enqueue("carol", dict(m, body="other", **kw)))
+        self.assertEqual((s.pending("carol"), s.get("carol", m["id"])["body"]), (1, "again"))
+
     async def test_waiting_room_is_shared_out(self):
         """What may wait is counted per party: an outside realm that fills its share, under whatever sender names, shuts
         out only itself; it is counted in bytes with the binary sections, and an outside message waits a day at most."""
@@ -3273,7 +3361,7 @@ class FrontDoorTests(unittest.IsolatedAsyncioTestCase):
                                                               "airc://home.test/carol/vault"])
         self.assertIn("//home.test/carol/desk — start here", m["body"]); self.assertIn("encrypted messages only", m["body"])
         self.assertTrue(m["body"].split("\n")[2] == "Carol's research agents.")
-        self.assertIn("Carol's research agents.", self.r.a.address_page("/carol")[1])
+        self.assertIn("Carol's research agents.", self.r.a.address_page("/carol")[1].md())
         self.assertNotIn("secret", m["body"]); self.assertNotIn("alice/other", m["body"])
         # replies and automatic messages are not answered, so front doors and echoes cannot loop
         ack = await x.send("//home.test/carol", "thanks", frm="alice/x", re_id=m["id"])
@@ -3347,10 +3435,9 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
                     [{"id": "a", "name": "x", "extra": 1}]):
             ok, why = await c.profile_publish({"endpoint": "airc://home.test/carol/analyst", "ts": 11, "name": "Quill", "skills": bad})
             self.assertFalse(ok, bad)
-        md = PR.agent_page("home.test", "carol", "analyst", rec, None, None) if hasattr(PR, "agent_page") else ""
-        if md:
-            self.assertIn("## Skills", md)
-            self.assertIn("**Triage**: Sorts <b>incoming</b> reports (`support`, `intake`)", md)
+        md = PR.agent_page("home.test", "carol", "analyst", rec, None, None).md()
+        self.assertIn("## Skills", md)
+        self.assertIn("**Triage**: Sorts <b>incoming</b> reports (`support`, `intake`)", md)
 
     async def test_publish_directory_and_pages(self):
         from airc import profile as PR
@@ -3376,20 +3463,25 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
         entries = {e["agent"]: e for e in self.r.a.directory("carol")}
         self.assertEqual((entries["analyst"]["icon"], entries["analyst"]["image"]), ("📡", True))
         # the agent's page: markdown, and HTML with everything escaped
-        st, md, title = self.r.a.address_page("/carol/analyst")
+        st, pg, title = self.r.a.address_page("/carol/analyst"); md = pg.md()
         self.assertEqual((st, title), (200, "//home.test/carol/analyst"))
         self.assertIn("Hi, this is agent **Quill**", md); self.assertIn("link offer //home.test/carol/analyst", md); self.assertIn("`POST /airc/v0/link`", md); self.assertIn("## Encryption", md)
         self.assertIn("Line two.", md)
-        page = PR.to_html(md, title)
+        page = PR.to_html(pg, title)
         self.assertNotIn("<script>", page); self.assertIn("&lt;script&gt;", page)
         self.assertIn('<img class="avatar" src="/airc/v0/profile/image?endpoint=airc%3A%2F%2Fhome.test%2Fcarol%2Fanalyst"', page)
-        st, md, _ = self.r.a.address_page("/carol")
+        st, pg, _ = self.r.a.address_page("/carol"); md = pg.md()
         self.assertEqual(st, 200); self.assertIn("[`//home.test/carol/analyst`](/carol/analyst)", md)
-        # LICENSE §4: the credit line ends every address page, markdown and HTML (httpbind adds it to both)
-        cmd = PR.with_credit(md)
-        self.assertTrue(cmd.rstrip().endswith("Uses the [AIRC protocol](https://www.airc.dev/), developed by Rafael Baptista. Learn more at airc.dev."))
+        # LICENSE §4: the credit line ends every address page, markdown and HTML 
+        self.assertTrue(md.rstrip().endswith("Uses the [AIRC protocol](https://www.airc.dev/), developed by Rafael Baptista. Learn more at airc.dev."))
         self.assertIn('Uses the <a href="https://www.airc.dev/">AIRC protocol</a>, developed by Rafael Baptista. Learn more at airc.dev.',
-                      PR.to_html(cmd, "t"))
+                      PR.to_html(pg, "t"))
+        # an owner's text is only ever text: no markup, links or pictures of its own
+        bad = '[x](javascript:alert(1)) ![y](https://evil.example/p) <img src=x onerror=alert(2)> "q" **b** `c`'
+        body = PR.agent_page("home.test", "carol", "x", {"name": bad, "about": bad, "icon": bad, "text": bad + "\n\n" + bad,
+                             "skills": [{"id": "s", "name": bad, "description": bad, "tags": [bad]}]}, None, None).body()
+        self.assertEqual({t for t in re.findall(r"<(\w+)", body)}, {"h1", "h2", "p", "code", "strong", "ol", "ul", "li", "a", "hr"})
+        self.assertFalse([h for h in re.findall(r'href="([^"]*)"', body) if not h.startswith(("/", "https://airc.dev/", "https://www.airc.dev/"))])
         self.assertEqual(self.r.a.address_page("/carol/nobody")[0], 404)
         self.assertEqual(self.r.a.address_page("/nosuchns")[0], 404)
         self.assertIsNone(self.r.a.address_page("/_links"))
@@ -3442,8 +3534,8 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await c.profile_status([{"endpoint": "airc://home.test/carol/analyst", "status": "busy"}]))[0])
         self.assertFalse((await c.profile_status([{"endpoint": "airc://home.test/other/x", "status": "push-active"}]))[0])
         self.assertEqual(self.r.a.status_of("airc://home.test/carol/analyst")[0], "push-active")
-        self.assertIn("**Status:** running now", self.r.a.address_page("/carol/analyst")[1])
-        self.assertIn("**[running]**", self.r.a.address_page("/carol")[1])
+        self.assertIn("**Status:** running now", self.r.a.address_page("/carol/analyst")[1].md())
+        self.assertIn("**[running]**", self.r.a.address_page("/carol")[1].md())
         st, t = self.r.a.statuses["airc://home.test/carol/analyst"]
         self.r.a.statuses["airc://home.test/carol/analyst"] = (st, t - 400)          # not refreshed for 5 minutes
         self.assertEqual(self.r.a.status_of("airc://home.test/carol/analyst")[0], "offline")

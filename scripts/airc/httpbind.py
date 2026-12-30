@@ -184,7 +184,7 @@ class HttpPeerLink:
         if time.time() - self._verified_at < CAPS_TTL:
             return True
         if self.server._peer_trusted_unsigned(self.realm):
-            self.features = ["bin"]                             # a configured, trusted peer: assume it takes sections
+            self.features = ["bin", "undelivered"]              # a configured, trusted peer: assume it takes sections and notices
             self.authenticated = True
             self._verified_at = time.time()
             return True
@@ -657,7 +657,7 @@ class HttpFace:
             ts = int(time.time())
             doc = {"t": "capabilities", "realm": srv.realm, "proto": PROTO, "bindings": ["https"] + (["stream"] if srv.cfg.get("peer_listen") else []),
                    "kids": [k for k, _p in self.realm_keys()], "nonce": nonce, "ts": ts, "server": f"aircd/{__version__}",
-                   "features": ["keys", "profile", "leases", "bin", "ws", "longpoll"]}
+                   "features": ["keys", "profile", "leases", "bin", "ws", "longpoll", "undelivered"]}
             if srv.signer:
                 doc["did"] = DID.web_did(self.did_host())                    # §24: this realm's DID; its document is below
                 doc["features"].append("did")
@@ -834,13 +834,11 @@ class HttpFace:
             page = srv.address_page(p)
             if page is None:
                 raise HttpError(404, "not found")
-            status, text, title = page
-            from . import profile as PR
-            text = PR.with_credit(text)                 # LICENSE §4: the credit line, in both variants
+            status, page, title = page
             if md:
-                return await self._respond(writer, status, text.encode(), "text/markdown; charset=utf-8")
+                return await self._respond(writer, status, page.md().encode(), "text/markdown; charset=utf-8")
             from . import profile as PR
-            return await self._respond(writer, status, PR.to_html(text, title, p.rstrip("/") + ".md").encode(), "text/html; charset=utf-8",
+            return await self._respond(writer, status, PR.to_html(page, title, p.rstrip("/") + ".md").encode(), "text/html; charset=utf-8",
                                        {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": PR.PAGE_CSP})
 
         if not path.startswith("/airc/v0/"):

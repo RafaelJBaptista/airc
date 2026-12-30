@@ -48,6 +48,7 @@ from . import profile as PR
 from .passports import PassportStore, MEDIA_TYPE as PASSPORT_TYPE
 from . import signing as S
 from .client import RECEIPT_TYPE, RECEIPT_STATES
+from .undelivered import UNDELIVERED_TYPE, SentQueued
 from .events import EventLog, Subscriber
 from .httpbind import HttpFace, HttpPeerLink, WsConn
 from .policy import Policy
@@ -336,6 +337,7 @@ class Server:
         self._flush_due: set[str] = set()                 # namespaces whose next flush is about to start
         self._flushed: dict[str, float] = {}              # namespace -> when its last flush ended
         self._given_up: list = []                         # (entry, code): senders to be told, see give_up
+        self._sent_queued = SentQueued(os.path.join(self.spool.dir, "sent.json"))     # what other realms may report undelivered (§6.8)
         self._in_flight_link: dict[str, object] = {}   # msg id -> the link it timed out on (B2)
         self._routing: dict[str, asyncio.Future] = {}   # msg id -> its routing outcome, while it is being routed (B9)
         # msg ids whose late ack arrived: drop them from the spool on flush
@@ -497,8 +499,9 @@ class Server:
             raise WireError("bad_hello", "peer must state its realm")
         link.realm = realm
         link.authenticated = await self._authenticate_hello(realm, hello)
+        link.offers = [str(f) for f in hello.get("features") or [] if isinstance(f, str)]
         self.peers.setdefault(realm, []).append(link)
-        welcome = {"t": "welcome", "realm": self.realm, "proto": PROTO, "server": f"aircd/{__version__}"}
+        welcome = {"t": "welcome", "realm": self.realm, "proto": PROTO, "server": f"aircd/{__version__}", "features": ["bin", "undelivered"]}
         if self.signer and hello.get("nonce"):
             welcome["sig"] = self.signer.sign_welcome(self.realm, realm, str(hello["nonce"]))
             welcome["kid"] = self.signer.kid
@@ -965,7 +968,10 @@ class Server:
 
     def _spool_timed_out(self, key: str, msg: dict, a: dict) -> None:
         if msg["id"] in self._in_flight:
-            self.spool.enqueue(key, msg)
+            if not self.spool.enqueue(key, msg):
+                self._in_flight.discard(msg["id"]); self._in_flight_link.pop(msg["id"], None)
+                a.clear(); a.update(self._id_taken(msg))
+                return
             self._spooled_at[msg["id"]] = key
 
     # What may wait for one of our namespaces, per sender's party: another realm, another fleet of this host, the fleet
@@ -988,7 +994,9 @@ class Server:
         meta = {"party": party, "route": str(to), **(grant or {})}
         if kind == "realm":
             meta["until"] = time.time() + float(lim["realm_seconds"])
-        self.spool.enqueue(ns, msg, meta)
+        if not self.spool.enqueue(ns, msg, meta):
+            log.warning("id %r of %r to %r is that of another message which waits: not kept", str(msg["id"])[:200], msg["from"][:200], msg["to"][:200])
+            return False
         return True
 
     def _grant(self, frm: A.Address, to: A.Address, by_link) -> dict:
@@ -1131,6 +1139,13 @@ class Server:
             return self._fail(mid, "expired", "expired")
         if self.spool.seen(mid):
             return wire.ack(mid, "delivered", "duplicate", "duplicate", self.resolver_uri)
+        # --- another realm's server reports a queued message as undelivered (§6.8) ---
+        if msg.get("type") == UNDELIVERED_TYPE:
+            if origin.kind == "client":
+                return self._fail(mid, "undelivered notices come from servers", "refused")
+            self.spool.mark_seen(mid)
+            self._undelivered(msg, frm, to)
+            return wire.ack(mid, "delivered", "", None, self.resolver_uri)       # the same answer whether it was of use or not
         # --- passport redemption addressed to this realm's _passport ----------
         if msg.get("type") == PASSPORT_TYPE:
             if origin.kind == "client":                 # §11.4: the server writes passport control; clients use passport frames
@@ -1198,6 +1213,8 @@ class Server:
         if a["status"] in ("delivered", "queued"):
             self.spool.mark_seen(mid)
             self.policy.note_delivery(frm, route_to)
+            if a["status"] == "queued" and not to.in_realm(self.realm) and not receipt:
+                self._sent_queued.add(msg, frm.key, to.realm)
             if by_link:
                 self.links.note_use(by_link.group(1), str(frm), str(to), sent=self._link_sent(by_link.group(1), frm, to))
             if receipt:                                     # §6.7: relays record seen/done in the audit stream
@@ -1380,17 +1397,22 @@ class Server:
         if link is None:
             if why == "no_such_authority":
                 return wire.ack(msg["id"], "failed", f"no AIRC authority at {key}", why, self.resolver_uri)
-            self.spool.enqueue(key, msg)
+            if not self.spool.enqueue(key, msg):
+                return self._id_taken(msg)
             detail = self.peer_errors.get(key)
             return wire.ack(msg["id"], "queued", f"{key} unreachable" + (f" ({detail})" if detail else "") + "; queued",
                             "authority_unreachable", self.resolver_uri)
         self.stats["out"] += 1
         a = await self._forward_and_wait(link, msg)
         if a["status"] == "failed" and a.get("code") == "link_down":
-            self.spool.enqueue(key, msg)
+            if not self.spool.enqueue(key, msg):
+                return self._id_taken(msg)
             return wire.ack(msg["id"], "queued", f"{key} link dropped; queued", "authority_unreachable", self.resolver_uri)
         self._spool_timed_out(key, msg, a)
         return a
+
+    def _id_taken(self, msg: dict) -> dict:
+        return wire.ack(msg["id"], "failed", "another message with this id waits already", "refused", self.resolver_uri)
 
     # ------------------------------------------------------------ peer links
     async def _peer_link(self, realm: str, port: int | None = None) -> tuple[Link | None, str]:
@@ -1434,7 +1456,7 @@ class Server:
             link = Link(conn, "peer")
             link.outbound = True
             try:
-                hello = {"t": "hello", "proto": PROTO, "role": "peer", "realm": self.realm, "agent": f"aircd/{__version__}", "features": ["bin"]}
+                hello = {"t": "hello", "proto": PROTO, "role": "peer", "realm": self.realm, "agent": f"aircd/{__version__}", "features": ["bin", "undelivered"]}
                 nonce = os.urandom(12).hex()
                 if self.signer:
                     hello.update(self.signer.sign_hello(realm, self.realm, nonce))
@@ -1455,6 +1477,7 @@ class Server:
                 tried.append(f"{ep}: handshake {e or type(e).__name__}")
                 await conn.close()
                 continue
+            link.offers = [str(f) for f in welcome.get("features") or [] if isinstance(f, str)]
             link.authenticated = True        # we dialled it: resolved via DNS, TLS to the target, welcome verified
             link.realm = key
             self.peers.setdefault(key, []).append(link)
@@ -1581,10 +1604,55 @@ class Server:
         for (frm, to), es in groups.items():
             ids = ", ".join(f"{wire.clean(e.id, 64)} (sent {time.strftime('%Y-%m-%d %H:%M', time.gmtime(e.ts))} UTC)" for e, _ in es[:10])
             why = "; ".join(sorted({self.GIVEN_UP.get(code, "the agent did not take it") for _, code in es}))
+            if not A.parse(frm).in_realm(self.realm):
+                self._spawn(self._tell_realm(A.parse(frm), es))
+                continue
             text = (f"[airc: NOT delivered to {wire.clean(to, 200)}: {len(es)} message(s) of yours that had been queued: {ids}"
                     + (f" and {len(es) - 10} more" if len(es) > 10 else "") + f". Reason: {why}. Send again if it still matters.]")
             note = wire.new_msg(f"airc://{self.realm}/_resolver", frm, text, re_id=es[0][0].id if len(es) == 1 else None)
             self._spawn(tell(note, A.parse(frm)))
+
+    # §6.8: at most so many notices to another realm at a time; that realm takes UNDELIVERED_PER_MIN from us
+    TELL_REALM_MAX = 50
+
+    async def _tell_realm(self, frm: A.Address, es: list) -> None:
+        """Tell another realm that messages of its endpoint frm will not be delivered (§6.8): one notice each, only an id
+        and a code. Whether a message was refused is not said: that would tell an outsider about our links."""
+        try:
+            link, _why = await self._peer_link(frm.realm, frm.port)
+            if link is not None and "undelivered" not in [*(getattr(link, "features", None) or []), *(getattr(link, "offers", None) or [])]:
+                log.info("%s doesn't take undelivered notices; %s is not told of %d message(s)", frm.realm, frm, len(es))
+                return
+            for e, code in es[:self.TELL_REALM_MAX]:
+                note = wire.new_msg(f"airc://{self.realm}/_resolver", str(frm), json.dumps({"code": "expired" if code == "expired" else "undeliverable"}),
+                                    mtype=UNDELIVERED_TYPE, re_id=e.id, ttl=3600)
+                a = await self._deliver_remote(note, frm)
+                if a["status"] == "failed":
+                    log.info("undelivered notice for %s to %s: %s", wire.clean(e.id, 64), frm, a.get("reason"))
+        except Exception:  # noqa: BLE001
+            log.exception("undelivered notice to %s", frm)
+
+    def _undelivered(self, msg: dict, frm: A.Address, to: A.Address) -> None:
+        """A notice from another realm's server (§6.8). It counts only for a message which this server itself recorded as
+        sent by that endpoint to that realm and queued, once. The agent reads our words, never the other side's."""
+        re_id, realm = msg.get("re"), frm.realm
+        if not self._sent_queued.allow(realm):
+            return
+        sent = self._sent_queued.take(re_id, to.key, realm) if frm.path == ("_resolver",) and frm.port is None else None
+        if sent is None:
+            log.info("undelivered notice from %s dropped: matches no waiting message of ours", realm)
+            return
+        try:
+            code = json.loads(msg.get("body") or "").get("code")
+        except (ValueError, AttributeError):
+            code = None
+        why = self.GIVEN_UP["expired"] if code == "expired" else "the other server could not deliver it"
+        text = (f"[airc: NOT delivered to {wire.clean(sent['to'], 200)}: 1 message(s) of yours that had been queued: {wire.clean(re_id, 64)} "
+                f"(sent {time.strftime('%Y-%m-%d %H:%M', time.gmtime(sent['ts']))} UTC). Reason: {why}. Send again if it still matters.]")
+        self.events.emit("msg.undelivered", id=re_id, **{"from": sent["from"], "to": sent["to"]}, code="expired" if code == "expired" else "undeliverable",
+                         hop="peer")
+        note = wire.new_msg(f"airc://{self.realm}/_resolver", str(to), text, re_id=re_id)
+        self._spawn(self._deliver_local(note, to, {"server": True}))
 
     async def _flush_realm(self, realm: str):
         msgs = self.spool.drain(realm)
@@ -1939,8 +2007,8 @@ class Server:
             return {"t": "profiled", "ok": rec is not None, "record": rec, "reason": "" if rec else "no profile"}
         return {"t": "profiled", "ok": False, "reason": "op must be publish or get"}
 
-    def address_page(self, path: str) -> tuple[int, str, str] | None:
-        """(status, markdown, title) for the web page of address path "<ns>[/<agent>...]" (§21.3),
+    def address_page(self, path: str) -> tuple | None:
+        """(status, profile.Page, title) for the web page of address path "<ns>[/<agent>...]" (§21.3),
         or None if the path is not an address of this realm."""
         segs = [x for x in path.strip("/").split("/") if x]
         if not segs:

@@ -455,6 +455,7 @@
      "leases",
      "ws",
      "longpoll",
+     "undelivered",
      "bin",
      "did",
      "cards"
@@ -3970,6 +3971,24 @@
    "required": [
     "state",
     "ts"
+   ],
+   "additionalProperties": true
+  },
+  "undeliveredBody": {
+   "type": "object",
+   "description": "§6.8 the body of an undelivered notice (type application/airc-undelivered+json).",
+   "properties": {
+    "code": {
+     "type": "string",
+     "examples": [
+      "expired",
+      "undeliverable"
+     ],
+     "description": "An unknown code counts as undeliverable."
+    }
+   },
+   "required": [
+    "code"
    ],
    "additionalProperties": true
   }

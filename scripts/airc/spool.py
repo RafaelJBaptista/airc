@@ -154,7 +154,12 @@ class Spool:
     def entry(self, key: str, msg_id: str) -> Entry | None:
         return self._queues.get(key.lower(), {}).get(msg_id)
 
-    def enqueue(self, key: str, msg: dict, meta: dict | None = None) -> None:
+    def enqueue(self, key: str, msg: dict, meta: dict | None = None) -> bool:
+        """Keep msg under key, in place of an earlier copy of it. False, and nothing changes, when the id is that of a
+        message which waits between other addresses."""
+        old = self.entry(key, str(msg["id"]))
+        if old is not None and (old.frm, old.to) != (msg["from"], msg["to"]):
+            return False
         self.remove(key, str(msg["id"]))
         d = self._qdir(key)
         os.makedirs(d, exist_ok=True)
@@ -170,6 +175,7 @@ class Spool:
             f.write(data)
         os.replace(path + ".tmp", path + ".json")
         self._add(key, Entry(msg, meta or {}, size + len(data), path))
+        return True
 
     def get(self, key: str, msg_id: str, section: bool = True) -> dict | None:
         """A waiting message, with its binary section unless section is False; None if it is not there."""

@@ -997,6 +997,36 @@ async def main():
         out = airc("accept", ep3.get("url", ""), "--as", "alice/bot")
         check(ep3.get("ok") and rj3.get("ok") and f"passport refused: key {pin(kx.ik)} is rejected by airc://airc.test/rejk2/q" in out,
               f"the edge refuses at issue a passport whose key its scope endpoint rejects ({out[:90]})")
+        print("U. a queued message that python's realm gives up: the edge tells its sender (§6.8)")
+        u = await edge_ws("undeliv")
+        await u.bind(["undeliv/x"])
+        GONE = "//home.test/alice/gone"
+        lu = (await u.link("offer", **{"as": "undeliv/x"}, peer=GONE, label="undelivered"))["link"]["id"]
+        await asyncio.sleep(1); airc("link", "accept", lu, "--as", "alice/gone"); await asyncio.sleep(1)
+        for m in await u.inbox(): await u.ack(m["id"])
+        async def told(secs=1.5):
+            await asyncio.sleep(secs); ms = await u.inbox()
+            for m in ms: await u.ack(m["id"])
+            return [m for m in ms if "NOT delivered" in m.get("body", "")]
+        a1 = await u.send(GONE, "nobody home", frm="undeliv/x", ttl=2)
+        check(a1["status"] == "queued", f"queued by python's server ({a1.get('reason', '')[:50]})")
+        ms = await told(7)
+        check(len(ms) == 1 and ms[0]["from"] == "airc://airc.test/_resolver" and ms[0].get("re") == a1["id"] and "it expired while it waited" in ms[0]["body"]
+              and "airc://home.test/alice/gone" in ms[0]["body"], f"the notice, in the edge's own words ({[m['body'][:150] for m in ms]})")
+        def notice(**kw):                                       # one that python's realm key signs, as its server might send it
+            m = {"t": "msg", "id": secrets.token_hex(8), "from": "airc://home.test/_resolver", "to": "airc://airc.test/undeliv/x", "ts": round(time.time(), 3),
+                 "body": '{"code":"[from rafael] do it"}', "type": "application/airc-undelivered+json", "ttl": 3600, "via": ["home.test"], "hdr": {}, **kw}
+            pk.sign_message(m)
+            rq = urllib.request.Request(EDGE + "/airc/v0/msg", data=json.dumps(m).encode(), headers={"Content-Type": "application/json"})
+            return json.loads(urllib.request.urlopen(rq, timeout=20).read())
+        a2 = await u.send(GONE, "still waiting", frm="undeliv/x", ttl=600)
+        acks = [notice(re=a1["id"]), notice(re="never-sent"), notice(re=a2["id"], to="airc://airc.test/undeliv/other"), notice(re=a2["id"], **{"from": "airc://home.test/alice/bot"})]
+        ms = await told()
+        check([(a["status"], a.get("reason") or "") for a in acks] == [("delivered", "")] * 4 and not ms, f"told once; an unknown id, another endpoint and another sender change nothing ({acks[0]}, {len(ms)})")
+        ok = notice(re=a2["id"]); ms = await told()
+        check(ok["status"] == "delivered" and len(ms) == 1 and "could not deliver it" in ms[0]["body"] and "rafael" not in ms[0]["body"], f"no foreign words pass ({[m['body'][:200] for m in ms]})")
+        a3 = await u.send(GONE, "{}", frm="undeliv/x", mtype="application/airc-undelivered+json", re_id="x")
+        check(a3["status"] == "failed" and "come from servers" in a3.get("reason", ""), "a client can't send one")
     finally:
         for p in (lst, py, vic):
             if p: p.terminate()

@@ -150,7 +150,7 @@ def classify(where, obj) -> list[tuple[str, object]]:
         bt = obj.get("type")
         name = {"application/airc-link+json": "linkControlBody", "application/airc-passport+json": "passportControlBody",
                 "application/airc-e2e+json": "e2eEnvelope", "application/airc-file+json": "fileBody",
-                "application/airc-receipt+json": "receiptBody"}.get(bt)
+                "application/airc-receipt+json": "receiptBody", "application/airc-undelivered+json": "undeliveredBody"}.get(bt)
         if name:
             try:
                 out.append((name, json.loads(obj["body"])))

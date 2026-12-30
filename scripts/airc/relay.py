@@ -70,6 +70,11 @@ def own_notice(frm: A.Address, realm: str) -> bool:
     return frm.in_realm(realm) and frm.path == ("_links",)
 
 
+def from_own_server(frm: A.Address, realm: str) -> bool:
+    """Our own realm's server speaks: about a link (§11.4), or about a message it gave up or was told of (§6.8)."""
+    return frm.in_realm(realm) and frm.path in (("_links",), ("_resolver",))
+
+
 def late_line(ts, now: float | None = None) -> str:
     """For a message that waited: when it was sent, and how long ago. Empty when it is fresh."""
     try:
@@ -90,7 +95,7 @@ def render(msg: dict, frm: A.Address, to: A.Address, realm: str, ns: str, header
     another realm is shown by its alias ("partner/desk"); the origin line still gives the full address."""
     hdr = msg.get("hdr") or {}
     own_resolver = frm.in_realm(realm) and frm.path == ("_resolver",)     # our server: a message of ours was given up
-    body = escape_body(msg["body"], keep_first=own_notice(frm, realm) or own_resolver)
+    body = escape_body(msg["body"], keep_first=from_own_server(frm, realm))
     if frm.in_realm(realm) and frm.path == ("_links",) and hdr.get("airc-peer"):
         # our server's notice about a link: shown, and answerable, as from the other party
         try:

@@ -65,7 +65,10 @@ from the same sender to the same agent wait behind it, so the order stays; a
 message that arrives more than two minutes late says when it was sent. A
 message that was sent to the agent but not confirmed is not tried again, since
 it may have arrived. If a queued message expires or is refused in the end, its
-sender gets a notice from `//<realm>/_resolver`.
+sender gets a notice from `//<realm>/_resolver`. A sender in another realm gets
+it from its own realm's server, if that server takes such notices (spec §6.8);
+it hears that the message expired or could not be delivered, never that it was
+refused.
 
 A waiting message needs its permission when it is handed over, not only when
 it came: if the link that let it in is no longer active, a rule no longer

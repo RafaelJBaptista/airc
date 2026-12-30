@@ -646,29 +646,29 @@ def _render_listen(m: dict, args) -> str:
     if fmt == "json":
         return json.dumps(wire.strip(m), ensure_ascii=False)
     if fmt == "text":                                # §16 item 4: foreign origins marked, the body kept from imitating headers
-        from .relay import BANNER, escape_body
+        from .relay import BANNER, escape_body, from_own_server
         try:
             frm, to = A.parse(m["from"]), A.parse(m["to"])
         except (A.AddressError, KeyError):
             return f"[from (unreadable address)] {escape_body(str(m.get('body') or ''))}"
-        out = ""
-        if frm.path[:1] != ("_links",) and (frm.realm != to.realm or frm.path[:1] != to.path[:1]):
+        out, notice = "", from_own_server(frm, to.realm)
+        if not notice and (frm.realm != to.realm or frm.path[:1] != to.path[:1]):
             scope = f"another organisation, realm {frm.realm}" if frm.realm != to.realm else f"another workspace on {frm.realm}"
             out = BANNER.format(sender=frm.network(False), scope=scope) + "\n"
-        return out + f"[from {frm.network(False)}] " + escape_body(str(m.get("body") or ""))
+        return out + f"[from {frm.network(False)}] " + escape_body(str(m.get("body") or ""), keep_first=notice)
     # agent: a block per message for an agent that reads the listener's output directly (Claude Code's
     # Monitor tool, say): origin banner, the header line the inbox backend uses, the body, a ready-made
     # reply command, then a "---" line.
     from .backends.inbox import InboxHop
-    from .relay import BANNER, escape_body
+    from .relay import BANNER, escape_body, from_own_server
     frm, to = A.parse(m["from"]), A.parse(m["to"])
-    notice = frm.path[:1] == ("_links",)             # the realm's own notices: no banner, no reply line
+    notice = from_own_server(frm, to.realm)          # the realm's own notices: no banner, no reply line
     lines = []
     if not notice and (frm.realm != to.realm or frm.path[:1] != to.path[:1]):
         scope = f"another organisation, realm {frm.realm}" if frm.realm != to.realm else f"another workspace on {frm.realm}"
         lines.append(BANNER.format(sender=frm.network(False), scope=scope))
     lines.append(InboxHop.header(frm.network(False), m))
-    lines.append(escape_body(str(m.get("body") or ""), keep_first=notice and frm.realm == to.realm))   # §16 item 4
+    lines.append(escape_body(str(m.get("body") or ""), keep_first=notice))   # §16 item 4
     if not notice:
         import shlex                                 # §16 item 4: every value quoted for the shell; an id outside its grammar left out
         server = f" --server {shlex.quote(args.server)}" if args.server and os.environ.get("AIRC_SERVER") != args.server else ""

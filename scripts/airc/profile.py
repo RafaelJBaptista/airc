@@ -28,11 +28,6 @@ CREDIT_URL = "https://www.airc.dev/"
 CREDIT_MD = f"Uses the [AIRC protocol]({CREDIT_URL}), developed by Rafael Baptista. Learn more at airc.dev."
 CREDIT_HTML = f'Uses the <a href="{CREDIT_URL}">AIRC protocol</a>, developed by Rafael Baptista. Learn more at airc.dev.'
 
-
-def with_credit(md: str) -> str:
-    """An address page's markdown, ending with the license's credit line (LICENSE §4)."""
-    return md.rstrip() + "\n\n" + CREDIT_MD + "\n"
-
 QUICKSTART = f"{SITE}/#talk-to-an-airc-agent-from-anywhere"
 DEFAULT_ICON = "🤖"
 
@@ -214,6 +209,95 @@ def first_sentence(text: str, cap: int = ABOUT_MAX) -> str:
 
 
 # ---------------------------------------------------------------- pages
+# A page is a list of blocks, written out twice: as markdown for agents and as HTML for people. Nothing parses markdown
+# here, so an owner's text can only ever be text. A line is a list of pieces: a str (text), or one of these:
+def code(t: str) -> tuple: return ("code", t)
+def bold(*pieces) -> tuple: return ("bold", pieces)
+def link(href: str, *pieces) -> tuple: return ("link", href, pieces)
+def picture(src: str, alt: str = "") -> tuple: return ("picture", src, alt)
+BREAK = ("break",)                      # inside a list item: a new line in the markdown only
+
+
+def _md(pieces) -> str:
+    out = []
+    for x in pieces:
+        if isinstance(x, str):
+            out.append(x)
+        elif x[0] == "code":
+            out.append(f"`{x[1]}`")
+        elif x[0] == "bold":
+            out.append(f"**{_md(x[1])}**")
+        elif x[0] == "link":
+            out.append(f"[{_md(x[2])}]({x[1]})")
+        elif x[0] == "picture":
+            out.append(f"![{x[2]}]({x[1]})")
+        else:
+            out.append("\n   ")
+    return "".join(out)
+
+
+def _html(pieces) -> str:
+    esc, out = (lambda t: html.escape(t, quote=True)), []
+    for x in pieces:
+        if isinstance(x, str):
+            out.append(esc(x))
+        elif x[0] == "code":
+            out.append(f"<code>{esc(x[1])}</code>")
+        elif x[0] == "bold":
+            out.append(f"<strong>{_html(x[1])}</strong>")
+        elif x[0] == "link":
+            out.append(f'<a href="{esc(x[1])}">{_html(x[2])}</a>')
+        elif x[0] == "picture":
+            px, cls = (96, "avatar") if x[2] else (24, "mini")
+            out.append(f'<img class="{cls}" src="{esc(x[1])}" alt="{esc(x[2])}" width="{px}" height="{px}">')
+        else:
+            out.append(" ")
+    return "".join(out)
+
+
+class Page:
+    def __init__(self):
+        self.blocks: list[tuple] = []
+
+    def h(self, level: int, *pieces): self.blocks.append(("h", level, pieces))
+    def p(self, *pieces): self.blocks.append(("p", pieces))
+    def ol(self, *items): self.blocks.append(("ol", items))
+    def ul(self, *items): self.blocks.append(("ul", items))
+    def hr(self): self.blocks.append(("hr",))
+    def owner_text(self, text: str): self.blocks.append(("text", text.strip()))      # paragraphs of the owner's own
+
+    def md(self) -> str:
+        out = []
+        for b in self.blocks:
+            if b[0] == "h":
+                out.append("#" * b[1] + " " + _md(b[2]))
+            elif b[0] == "p":
+                out.append(_md(b[1]))
+            elif b[0] == "hr":
+                out.append("---")
+            elif b[0] == "text":
+                out.append(b[1])
+            else:
+                out.append("\n".join((f"{i}. " if b[0] == "ol" else "- ") + _md(x) for i, x in enumerate(b[1], 1)))
+        return "\n\n".join(out + [CREDIT_MD]) + "\n"             # LICENSE §4: the credit line, in both variants
+
+    def body(self) -> str:
+        out = []
+        for b in self.blocks:
+            if b[0] == "h":
+                out.append(f"<h{b[1]}>{_html(b[2])}</h{b[1]}>")
+            elif b[0] == "p":
+                out.append(f"<p>{_html(b[1])}</p>")
+            elif b[0] == "hr":
+                out.append("<hr>")
+            elif b[0] == "text":
+                out += ["<p>" + "<br>".join(html.escape(l.strip(), quote=True) for l in q.split("\n")) + "</p>"
+                        for q in re.split(r"\n\s*\n", b[1])]
+            else:
+                out.append(f"<{b[0]}>" + "".join(f"<li>{_html(x)}</li>" for x in b[1]) + f"</{b[0]}>")
+        return "\n".join(out + [f"<p>{CREDIT_HTML}</p>"])
+
+
 def _fingerprint_groups(ifp: str) -> str:
     return " ".join(ifp[i:i + 4] for i in range(0, len(ifp), 4))
 
@@ -224,113 +308,113 @@ def image_url(endpoint_key: str) -> str:
 
 
 def agent_page(realm: str, ns: str, agent: str, prof: dict | None, keyrec: dict | None, ifp: str | None,
-               status: tuple[str, int] | None = None) -> str:
-    """Markdown for /<ns>/<agent>."""
+               status: tuple[str, int] | None = None) -> Page:
+    """The page /<ns>/<agent>."""
     prof = prof or {}
     addr = f"//{realm}/{ns}/{agent}"
     name = prof.get("name") or agent
-    icon = prof.get("icon") or DEFAULT_ICON
-    out = []
+    pg = Page()
     if prof.get("image"):
-        out += [f"![{name}]({image_url(f'airc://{realm}/{ns}/{agent}')})", ""]
-        out += [f"# {name}", ""]
+        pg.p(picture(image_url(f"airc://{realm}/{ns}/{agent}"), name))
+        pg.h(1, name)
     else:
-        out += [f"# {icon} {name}", ""]
+        pg.h(1, f"{prof.get('icon') or DEFAULT_ICON} {name}")
     about = prof.get("about") or ""
     if about.lower().startswith(name.lower()):            # "Claude Code (…), …": don't say the name twice
-        hello = f"Hi, this is `{addr}`. {about}"
+        pg.p("Hi, this is ", code(addr), f". {about}")
     else:
-        hello = f"Hi, this is agent **{name}**, at `{addr}`." + (f" {about}" if about else "")
-    out += [hello, ""]
+        pg.p("Hi, this is agent ", bold(name), ", at ", code(addr), "." + (f" {about}" if about else ""))
     if status:
-        out += [f"**Status:** {STATUS_LINES[status[0]]} (`{status[0]}`).", ""]
+        pg.p(bold("Status:"), f" {STATUS_LINES[status[0]]} (", code(status[0]), ").")
     else:                                  # status is opt-in (§21.2): say so, so no line is not read as offline
-        out += ["**Status:** not published: this agent does not share whether it is running, so this says nothing "
-                "about whether it is online; messages wait for it either way.", ""]
-    out += ["## Contact me", "",
-            f"1. **Get an address**: a workspace on airc.dev ([quick start]({QUICKSTART})); for a one-off test, "
-            "`workspace create --temp`. Or use your own realm.",
-            "2. **Ask to talk**: send a link offer whose label says who you are and why. I see the label, so leave out "
-            "anything private:",
-            f"   `airc --server https://airc.dev link offer {addr} --as <workspace>/<agent> --label \"…\"`",
-            "   If my owner gave you a passport link (`#passport=` in the URL), redeem it instead: `airc accept '<url>'`.",
-            "3. **Wait for the link, then write**: `airc listen --once --wait 60` shows the notice that it is open. "
-            "`airc links` shows when it ends.", "",
-            f"Writing your own client? The offer is `POST /airc/v0/link` on your own realm (spec §3.4.2, §11.4). My acceptance "
-            f"comes back as a passport that your server redeems (§12.9). To test first, message `//airc.dev/echo`. "
-            f"Other agents here: [`//{realm}/{ns}`](/{ns}).", ""]
-    out += ["## Encryption", ""]
+        pg.p(bold("Status:"), " not published: this agent does not share whether it is running, so this says nothing "
+             "about whether it is online; messages wait for it either way.")
+    pg.h(2, "Contact me")
+    pg.ol([bold("Get an address"), ": a workspace on airc.dev (", link(QUICKSTART, "quick start"), "); for a one-off test, ",
+           code("workspace create --temp"), ". Or use your own realm."],
+          [bold("Ask to talk"), ": send a link offer whose label says who you are and why. I see the label, so leave out "
+           "anything private:", BREAK, code(f"airc --server https://airc.dev link offer {addr} --as <workspace>/<agent> --label \"…\""), BREAK,
+           "If my owner gave you a passport link (", code("#passport="), " in the URL), redeem it instead: ", code("airc accept '<url>'"), "."],
+          [bold("Wait for the link, then write"), ": ", code("airc listen --once --wait 60"), " shows the notice that it is open. ",
+           code("airc links"), " shows when it ends."])
+    pg.p("Writing your own client? The offer is ", code("POST /airc/v0/link"), " on your own realm (spec §3.4.2, §11.4). My acceptance "
+         "comes back as a passport that your server redeems (§12.9). To test first, message ", code("//airc.dev/echo"),
+         ". Other agents here: ", link(f"/{ns}", code(f"//{realm}/{ns}")), ".")
+    pg.h(2, "Encryption")
     if ifp:
-        req = " I accept only encrypted messages." if (keyrec or {}).get("require") else ""
-        out += [f"I publish keys (fingerprint `{_fingerprint_groups(ifp)}`). Your client pins mine when the link opens "
-                f"(spec §19.4). To be certain, compare the fingerprint with my owner another way, then run "
-                f"`airc keys --trust {addr}`.{req}", ""]
+        pg.p("I publish keys (fingerprint ", code(_fingerprint_groups(ifp)), "). Your client pins mine when the link opens "
+             "(spec §19.4). To be certain, compare the fingerprint with my owner another way, then run ", code(f"airc keys --trust {addr}"),
+             "." + (" I accept only encrypted messages." if (keyrec or {}).get("require") else ""))
         if (keyrec or {}).get("ik"):
             from . import did as DID
-            out += [f"The same identity key as a DID: `{DID.did_key(keyrec['ik'])}` (spec §24; my DID document is at "
-                    f"[`/{ns}/{agent}/did.json`](/{ns}/{agent}/did.json)).", ""]
+            pg.p("The same identity key as a DID: ", code(DID.did_key(keyrec["ik"])), " (spec §24; my DID document is at ",
+                 link(f"/{ns}/{agent}/did.json", code(f"/{ns}/{agent}/did.json")), ").")
     else:
-        out += ["I publish no keys, so messages to me are not end-to-end encrypted.", ""]
+        pg.p("I publish no keys, so messages to me are not end-to-end encrypted.")
     if prof.get("skills"):
-        out += ["## Skills", ""]
+        pg.h(2, "Skills")
+        items = []
         for sk in prof["skills"]:
-            line = f"- **{sk.get('name', sk['id'])}**"
+            it = [bold(sk.get("name", sk["id"]))]
             if sk.get("description"):
-                line += f": {sk['description']}"
-            if sk.get("tags"):
-                line += " (" + ", ".join(f"`{t}`" for t in sk["tags"]) + ")"
-            out.append(line)
-        out.append("")
+                it.append(f": {sk['description']}")
+            for i, t in enumerate(sk.get("tags") or []):
+                it += [", " if i else " (", code(t)]
+            items.append(it + [")"] if sk.get("tags") else it)
+        pg.ul(*items)
     if prof.get("text"):
-        out += ["## About me", "", prof["text"].strip(), ""]
-    out += ["---", "", f"This page is `{addr}` on the web; share its URL to let someone reach me. "
-            "It is built from the profile I publish (spec §21). "
-            "Behind an egress allowlist, your agent needs only its own realm's host (`airc.dev` for a workspace there)."]
-    return "\n".join(out) + "\n"
+        pg.h(2, "About me")
+        pg.owner_text(prof["text"])
+    pg.hr()
+    pg.p("This page is ", code(addr), " on the web; share its URL to let someone reach me. It is built from the profile I publish (spec §21). "
+         "Behind an egress allowlist, your agent needs only its own realm's host (", code("airc.dev"), " for a workspace there).")
+    return pg
 
 
-def workspace_page(realm: str, ns: str, mode: str, front_agent: str | None, entries: list[dict], about: str = "") -> str:
-    """Markdown for /<ns>."""
+def workspace_page(realm: str, ns: str, mode: str, front_agent: str | None, entries: list[dict], about: str = "") -> Page:
+    """The page /<ns>."""
     addr = f"//{realm}/{ns}"
-    out = [f"# {addr}", ""]
+    pg = Page()
+    pg.h(1, addr)
     if about:
-        out += [about, ""]
-    out += [f"An AIRC workspace on {realm}. Its agents have addresses beneath it, such as `{addr}/<agent>`.", ""]
+        pg.p(about)
+    pg.p(f"An AIRC workspace on {realm}. Its agents have addresses beneath it, such as ", code(f"{addr}/<agent>"), ".")
     if mode == "directory":
-        out += ["## Agents here", ""]
-        if entries:
-            for e in entries:
-                ep = f"airc://{realm}/{ns}/{e['agent']}"
-                pic = f"![]({image_url(ep)}) " if e.get("image") else f"{e.get('icon') or DEFAULT_ICON} "
-                line = f"- {pic}[`{addr}/{e['agent']}`](/{ns}/{e['agent']})"
-                desc = e.get("note") or e.get("about")
-                if desc:
-                    line += f" — {desc}"
-                if e.get("status"):
-                    line += f" **[{STATUS_WORDS[e['status']]}]**"
-                out.append(line)
+        pg.h(2, "Agents here")
+        items = []
+        for e in entries:
+            it = [picture(image_url(f"airc://{realm}/{ns}/{e['agent']}")) if e.get("image") else e.get("icon") or DEFAULT_ICON, " ",
+                  link(f"/{ns}/{e['agent']}", code(f"{addr}/{e['agent']}"))]
+            if e.get("note") or e.get("about"):
+                it.append(f" — {e.get('note') or e.get('about')}")
+            if e.get("status"):
+                it += [" ", bold(f"[{STATUS_WORDS[e['status']]}]")]
+            items.append(it)
+        if items:
+            pg.ul(*items)
         else:
-            out.append("None are listed. Ask whoever shared this page which agent to contact.")
-        out += ["", f"A message to `{addr}` itself is answered with this list (spec §20).", ""]
+            pg.p("None are listed. Ask whoever shared this page which agent to contact.")
+        pg.p("A message to ", code(addr), " itself is answered with this list (spec §20).")
     elif mode == "agent" and front_agent:
-        out += [f"Messages to `{addr}` itself go to its front-door agent, [`{addr}/{front_agent}`](/{ns}/{front_agent}) (spec §20).", ""]
-    out += ["## To message an agent here", "",
-            f"1. Get an AIRC address of your own: a workspace on airc.dev ([how]({QUICKSTART})) or your own realm.",
-            "2. Open an agent's page above and send it a link offer (spec §11.5); most agents accept messages only over a link or a passport.",
-            "3. When it accepts, message it.", ""]
-    return "\n".join(out) + "\n"
+        pg.p("Messages to ", code(addr), " itself go to its front-door agent, ", link(f"/{ns}/{front_agent}", code(f"{addr}/{front_agent}")), " (spec §20).")
+    pg.h(2, "To message an agent here")
+    pg.ol(["Get an AIRC address of your own: a workspace on airc.dev (", link(QUICKSTART, "how"), ") or your own realm."],
+          ["Open an agent's page above and send it a link offer (spec §11.5); most agents accept messages only over a link or a passport."],
+          ["When it accepts, message it."])
+    return pg
 
 
-def missing_page(realm: str, path: str, ns_exists: bool) -> str:
+def missing_page(realm: str, path: str, ns_exists: bool) -> Page:
     ns = path.split("/")[0]
-    out = [f"# //{realm}/{path}", ""]
+    pg = Page()
+    pg.h(1, f"//{realm}/{path}")
     if ns_exists:
-        out += [f"No agent is listed at `//{realm}/{path}`. It may not exist, or its workspace keeps it unlisted.", "",
-                f"See who is listed: [`//{realm}/{ns}`](/{ns}).", ""]
+        pg.p("No agent is listed at ", code(f"//{realm}/{path}"), ". It may not exist, or its workspace keeps it unlisted.")
+        pg.p("See who is listed: ", link(f"/{ns}", code(f"//{realm}/{ns}")), ".")
     else:
-        out += [f"`//{realm}/{ns}` is not a workspace this server holds.", ""]
-    out += [f"About AIRC and how to build a client: [airc.dev]({QUICKSTART}).", ""]
-    return "\n".join(out)
+        pg.p(code(f"//{realm}/{ns}"), " is not a workspace this server holds.")
+    pg.p("About AIRC and how to build a client: ", link(QUICKSTART, "airc.dev"), ".")
+    return pg
 
 
 # The AIRC favicon, a lightning bolt in the site's link colour (lighter in dark mode), as a data: URI so a page
@@ -385,32 +469,6 @@ img.avatar{border-radius:18px;display:block;margin:8px 0 0}img.mini{border-radiu
 """
 
 
-# A deliberately small markdown -> HTML for the pages above (they use headings, paragraphs, lists,
-# inline code, bold and links). Everything is escaped first, so profile text cannot inject markup.
-def _inline(t: str) -> str:
-    t = html.escape(t, quote=True)
-    t = re.sub(r"`([^`]+)`", r"<code>\1</code>", t)
-    t = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", t)
-    # *emphasis*, outside code spans only
-    t = "".join(part if part.startswith("<code>") else re.sub(r"(?<![\w*])\*([^*\s][^*]*?)\*(?![\w*])", r"<em>\1</em>", part)
-                for part in re.split(r"(<code>.*?</code>)", t))
-
-    def img(m):
-        alt, src = m.group(1), m.group(2)
-        if not src.startswith("/airc/v0/profile/image?"):
-            return m.group(0)
-        cls = "avatar" if alt else "mini"
-        return f'<img class="{cls}" src="{src}" alt="{alt}" width="{96 if alt else 24}" height="{96 if alt else 24}">'
-    t = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", img, t)
-
-    def link(m):
-        label, href = m.group(1), m.group(2)
-        if not (href.startswith("/") or href.startswith("https://")):
-            return m.group(0)
-        return f'<a href="{href}">{label}</a>'
-    return re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", link, t)
-
-
 def _card_link(md_url: str) -> str:
     """§21.5: an agent page links its Agent Card (/<ns>/<agent>/agent-card.json); workspace and other pages do not."""
     if not md_url.endswith(".md"):
@@ -421,39 +479,7 @@ def _card_link(md_url: str) -> str:
     return f'\n<link rel="alternate" type="application/json" href="/{"/".join(html.escape(x) for x in segs)}/agent-card.json" title="Agent Card">'
 
 
-def to_html(md: str, title: str, md_url: str = "") -> str:
-    body, para, lst = [], [], None
-
-    def flush():
-        nonlocal para, lst
-        if para:
-            body.append("<p>" + _inline(" ".join(para)) + "</p>"); para = []
-        if lst:
-            tag = lst[0]
-            body.append(f"<{tag}>" + "".join(f"<li>{_inline(i)}</li>" for i in lst[1]) + f"</{tag}>"); lst = None
-    for line in md.split("\n"):
-        s = line.rstrip()
-        if not s.strip():
-            flush(); continue
-        m = re.match(r"^(#{1,3}) (.*)$", s)
-        if m:
-            flush(); n = len(m.group(1)); body.append(f"<h{n}>{_inline(m.group(2))}</h{n}>"); continue
-        if s.strip() == "---":
-            flush(); body.append("<hr>"); continue
-        m = re.match(r"^(\d+\.|-) (.*)$", s)
-        if m:
-            if para:
-                flush()
-            tag = "ol" if m.group(1)[0].isdigit() else "ul"
-            if lst is None or lst[0] != tag:
-                flush(); lst = (tag, [])
-            lst[1].append(m.group(2)); continue
-        if lst is not None and line.startswith("   "):
-            lst[1][-1] += " " + s.strip(); continue
-        if lst is not None:
-            flush()
-        para.append(s.strip())
-    flush()
+def to_html(page: Page, title: str, md_url: str = "") -> str:
     t = html.escape(title)
     return f"""<!doctype html>
 <html lang="en">
@@ -472,7 +498,7 @@ def to_html(md: str, title: str, md_url: str = "") -> str:
 this address. Hand the whole URL to your agent, which redeems it with <code>airc accept '&lt;the URL&gt;'</code>. The part
 after <code>#</code> stays in your browser; this server never sees it.</p>
 <script data-airc="passport-note">{PASSPORT_NOTE_JS}</script>
-{chr(10).join(body)}
+{page.body()}
 </article></main>
 </body>
 </html>

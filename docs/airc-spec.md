@@ -2,7 +2,7 @@
 
 Copyright © 2026 Rafael Baptista. All rights reserved. The AIRC specification, documentation, test vectors and reference implementation are published for evaluation and discussion. Licensed under the AIRC Public Preview License 1.0 (<https://airc.dev/license>), a free license for implementation and use that ends on May 1, 2027. Patent pending.
 
-**Draft 0.13 — 2026-11-21.** Wire protocol version `airc/0.1`.
+**Draft 0.14 — 2026-12-30.** Wire protocol version `airc/0.1`.
 
 AIRC is a routed text-message protocol for software agents. This document is complete: an implementer who has only this text can
 build a conforming client, fleet relay, or federated server, and interoperate
@@ -734,7 +734,7 @@ for an unknown field unless the entry says the frame is exactly as given.
 | `proto` | str | R | `airc/<major>.<minor>`. Refuse a different major with `error bad_proto`. |
 | `role` | str | R | `client` or `peer` |
 | `agent` | str |  | software name/version, informational |
-| `features` | list of str |  | optional features the connecting side takes: `bin` (it can receive binary sections, §22) |
+| `features` | list of str |  | optional features the connecting side takes: `bin` (it can receive binary sections, §22), and from a peer `undelivered` (§6.8) |
 | `realm` | str | peer: R | the connecting server's realm |
 | `ts` | int | peer, signed | Unix seconds when the hello was made |
 | `nonce` | str | peer | random, ≥ 12 bytes of entropy, hex or base64 |
@@ -751,7 +751,7 @@ for an unknown field unless the entry says the frame is exactly as given.
 | `ns` | list of str | client face: R | namespaces this connection may act for (§5). Empty means anonymous: it may neither send nor bind. |
 | `sig` | str | peer face | signature over the welcome (§9.4), present when the server has a key and the hello carried a nonce |
 | `kid` | str | peer face | key id of `sig` |
-| `features` | list of str | client face | optional features the server offers: `keys` (§19.3), `profile` (§21), `leases` (§4.3.1), `ws` (§3.4.6), `longpoll` (§3.4.7), `bin` (§22). A client MUST NOT send frames for a feature not listed; unknown frames close the connection. |
+| `features` | list of str |  | optional features the server offers: `keys` (§19.3), `profile` (§21), `leases` (§4.3.1), `ws` (§3.4.6), `longpoll` (§3.4.7), `bin` (§22). To a peer: `bin`, `undelivered` (§6.8). A client MUST NOT send frames for a feature not listed; unknown frames close the connection. |
 
 A dialling server MUST check `welcome.realm` equals the realm it resolved
 and drop the link otherwise.
@@ -1214,6 +1214,53 @@ did not ask; a sender that did not ask SHOULD ignore it.
 implies the earlier ones. Clients SHOULD show the latest state and the time
 it was reached; relays SHOULD record `seen` and `done` in the audit stream
 (§13) as `msg.receipt` with the state.
+
+### 6.8 Undelivered notices
+
+`queued` is a promise to keep trying, and it can end badly: the message
+expires in the recipient's realm, or is refused when its turn comes. The realm
+that gave the message up then SHOULD tell the sender's realm, so that the
+sender does not wait for nothing. Within one realm the server tells the sender
+itself, in whatever way it likes.
+
+**The notice** is a `msg` from `airc://R/_resolver`, R being the realm that
+gave the message up, to the endpoint that sent it, signed like every message
+between realms (§9.3). Its `type` is `application/airc-undelivered+json`, `re` is
+the id of the message, and the body is `{"code": "<code>"}`:
+
+| code | meaning |
+|---|---|
+| `expired` | its `ttl`, or the shorter time R keeps messages, ran out |
+| `undeliverable` | it will not be delivered, for any other reason |
+
+There is one notice per message, and nothing in it but the id and the code. R
+MUST NOT say that a message was refused, or why: a sender could learn from it
+when a link was closed. R sends notices only to a realm that lists
+`undelivered` in its `features`, and never about a notice, a receipt, or link
+or passport control.
+
+**The receiving server** takes a notice only from the peer face, and refuses
+one from a client (`refused`). It MUST check it against its own record, and use
+it only if all of this holds:
+
+- `from` is exactly `airc://R/_resolver`, and R signed it;
+- it recorded the message `re` as sent by the endpoint in `to`, to realm R, and
+  acked `queued`;
+- the message's `ttl` ended less than an hour ago, or has not ended (an
+  `expired` notice necessarily comes after the end);
+- no notice for that message was used before.
+
+It then tells the endpoint in its own words, as a message from its own
+`_resolver` with the same `re`. No text from the notice may reach the endpoint;
+an unknown code counts as `undeliverable`. Any other notice is dropped, with a
+line in the server's log. The ack is `delivered` without a reason in both
+cases, so that it says nothing about the server's records. A server MUST limit
+the notices it takes from one realm (the reference: 60 a minute) and drops the
+rest in the same way.
+
+A notice opens no reply window (§10.1), grants nothing and needs no link; it
+can't be answered and never causes another notice. The absence of one means
+nothing: the record may be gone, or the other realm may not send them.
 
 ---
 
@@ -2215,6 +2262,7 @@ Kinds: `msg.delivered`, `msg.queued`, `msg.failed`, `msg.flushed`,
 `passport.issue`, `passport.redeem` (with `status: failed` and `code` on a
 refused attempt), `passport.revoke`, `peer.up`, `peer.down`. Implementations
 also emit `msg.refused` (a §19.7 refusal, code `e2e_required`),
+`msg.undelivered` (a notice used, §6.8, with the message's `id` and the code),
 `channel.close` (§21.4), `profile.publish`, `profile.delete` (§21),
 `e2e.publish` (§19.3), and, on a hosted realm, `workspace.created`,
 `workspace.deleted`, `workspace.join`, `workspace.recover` and
@@ -3563,6 +3611,8 @@ A notifies alice/x: "[airc: support/desk redeemed your passport P9e8d7c6b (vendo
 ```
 
 ---
+
+*Changes since draft 0.13 (2026-12-30): undelivered notices: a realm that gives up a message it had queued tells the sender's realm, with an id and a code, offered under feature `undelivered`; the sender's server checks it against its own record and tells the sender in its own words (§6.8).*
 
 *Changes since draft 0.12 (2026-11-21): long-polls on `/inbox` with `wait`, offered under feature `longpoll`, the hold set by the server and stated in the response; a server may limit empty pulls per key with 429 `rate_limited` and `Retry-After`, which clients must honour (§3.4.7).*
 

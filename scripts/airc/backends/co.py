@@ -25,7 +25,8 @@ socket instead of channel.sock, confirmed by the session's transcript (see
 backends/inbox.py). An agent with no live session falls back to the paths
 above, so stopped and compacting agents behave as before.
 
-Options: agents_dir, co_dir (where co_channel.py lives), autostart, profile (full | icons | names | off), status (on | off)
+Options: agents_dir, co_dir (where co_channel.py lives), autostart, profile (full | icons | names | off), status (on | off),
+senders (comma-separated tool names allowed as senders besides the agents)
 (off|local|all, default local), log (bool, default True),
 lasthop (channel|inbox, default channel), inbox_agents (comma-separated
 allow-list), sessions_dir, projects_dir.
@@ -47,7 +48,7 @@ class Backend:
     def __init__(self, agents_dir: str | None = None, co_dir: str | None = None, autostart="local",
                  log: bool = True, lasthop: str = "channel", inbox_agents: str = "",
                  sessions_dir: str | None = None, projects_dir: str | None = None, profile: str = "full",
-                 status: str | bool = "off", **_):
+                 status: str | bool = "off", senders: str = "", **_):
         self.co_dir = co_dir or os.environ.get("CO_SCRIPT_DIR") or self._find_co_dir()
         if self.co_dir and self.co_dir not in sys.path:
             sys.path.insert(0, self.co_dir)
@@ -55,6 +56,10 @@ class Backend:
             self.co_channel = importlib.import_module("co_channel")
             self.co_paths = importlib.import_module("co_paths")
             self.co_status = importlib.import_module("co_status")
+            try:
+                self.co_agents = importlib.import_module("co_agents")   # renamable agents (2026-12-14): name -> id
+            except ImportError:
+                self.co_agents = None
         except ImportError as e:
             raise RuntimeError(f"co backend: co tools not importable from {self.co_dir!r}: {e}")
         self.agents_dir = agents_dir or os.environ.get("CO_AGENTS_DIR") or self.co_paths.AGENTS_DIR
@@ -76,6 +81,9 @@ class Backend:
             raise RuntimeError(f"co backend: lasthop must be channel|inbox, not {lasthop!r}")
         self.lasthop = lasthop
         self.inbox_agents = {a.strip() for a in str(inbox_agents or "").split(",") if a.strip()}
+        # sender names that are not agent directories but may speak in this fleet (tools, e.g. "co-ci");
+        # never a person's name
+        self.extra_senders = {a.strip() for a in str(senders or "").split(",") if a.strip()}
         self.inbox = None
         if lasthop == "inbox":
             from .inbox import InboxHop
@@ -109,8 +117,62 @@ class Backend:
         hop = f", lasthop=inbox[{','.join(sorted(self.inbox_agents)) or '*'}]" if self.lasthop == "inbox" else ""
         return f"co(agents_dir={self.agents_dir}, autostart={self.autostart}{hop})"
 
+    def agent_id(self, agent: str) -> str:
+        """The agent's permanent id for an address segment that may be its id, current name or a former
+        name (co_agents.resolve). Unknown names come back unchanged, so the isdir checks decide."""
+        ca = getattr(self, "co_agents", None)
+        try:
+            return (ca.resolve(agent) if ca else None) or agent
+        except Exception:  # noqa: BLE001  (a broken agents.json must not stop delivery to plain ids)
+            return agent
+
     def exists(self, agent: str) -> bool:
-        return os.path.isdir(os.path.join(self.agents_dir, agent))
+        return os.path.isdir(os.path.join(self.agents_dir, self.agent_id(agent)))
+
+    def knows_sender(self, name: str) -> bool:
+        """Whether a sender name from this fleet is one of its agents (or a tool named in the senders option).
+        Anything else, such as a process with no agent name or a person's name, is labelled unknown by the relay."""
+        if name.lower() in self.person_names():         # before anything else: a directory must not make a person
+            return False
+        if name.lower() == "slack":                       # the Slack bridge's label: only when the operator lists it
+            return name in self.extra_senders             # in senders=, never because a directory exists
+        return name in self.extra_senders or self.exists(name)
+
+    def person_names(self) -> set[str]:
+        """Names no fleet sender may carry: every person in co's humans.json (key, aliases, Slack handles, logins,
+        real name) and this host's login name. Re-read when the file changes; an unreadable file still leaves
+        the login name. ("slack" is handled in knows_sender: allowed only when listed in senders=.)"""
+        import getpass
+        path = getattr(self.co_paths, "HUMANS_PATH", None) or os.path.expanduser("~/.claude/co/humans.json")
+        try:
+            mt = os.path.getmtime(path)
+        except OSError:
+            mt = None
+        cached = self.__dict__.get("_persons")
+        if cached and cached[0] == mt:
+            return cached[1]
+        names = set()
+        try:
+            names.add(getpass.getuser())
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            with open(path, encoding="utf-8") as f:
+                people = json.load(f)
+            for key, rec in people.items():
+                if key.startswith("_") or not isinstance(rec, dict):
+                    continue
+                names.add(key)
+                for field in ("aliases", "slack_names", "logins"):
+                    names.update(str(v) for v in rec.get(field) or [])
+                real = str(rec.get("real_name") or "").split()
+                if real:
+                    names.update((real[0], "-".join(real)))
+        except (OSError, ValueError, AttributeError):
+            pass
+        out = {re.sub(r"[^a-z0-9-]+", "-", n.lower()).strip("-") for n in names} - {""}
+        self._persons = (mt, out)
+        return out
 
     def profile(self, agent: str) -> dict | None:
         """The agent's public profile (spec §21): its name, the first sentence of its goals.md
@@ -120,6 +182,12 @@ class Backend:
         if not os.path.isdir(d) or self.profile_mode == "off":
             return None
         rec: dict = {"name": agent}
+        ca = getattr(self, "co_agents", None)
+        if ca:
+            try:
+                rec["name"] = ca.display_name(agent) or agent       # the address stays the id; people see the name
+            except Exception:  # noqa: BLE001
+                pass
         if self.profile_mode == "names":
             return rec
         if self.profile_mode == "full":                         # icons: no Mission sentence, text stays private
@@ -180,6 +248,7 @@ class Backend:
             pass
 
     async def deliver(self, agent: str, sender: str, text: str, msg: dict, local: bool = False):
+        agent = self.agent_id(agent)                            # a name or former name reaches the agent's id
         loop = asyncio.get_running_loop()
         if self._uses_inbox(agent) and not self.co_status.is_compacting(agent):
             status, reason = await self.inbox.deliver(agent, sender, msg, text)

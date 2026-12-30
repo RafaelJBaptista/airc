@@ -28,6 +28,7 @@ Header policy (what the model sees before the body):
 from __future__ import annotations
 
 import asyncio
+import collections
 import time
 import logging
 import os
@@ -117,6 +118,9 @@ def render(msg: dict, frm: A.Address, to: A.Address, realm: str, ns: str, header
     return sender, "\n".join(lines)
 
 
+RELAY_SEEN_MAX = 20000          # message ids remembered for the duplicate check (a few days of a busy fleet)
+
+
 class Relay:
     def __init__(self, namespace: str, backend, *, socket: str, ns_claim=None, header: str = "minimal",
                  server: str | None = None, key: str | None = None, insecure: bool = False):
@@ -134,9 +138,42 @@ class Relay:
         self._published: set[str] = set()
         self.receipts: ReceiptSender | None = None       # §6.7: `seen` once the backend has handed a message to its agent
         self.asked = AskedIndex()                        # what each message asked for, so `airc done <id>` can answer later
+        self._attempts: dict[str, asyncio.Future] = {}  # §7.3 at the last hop: message id -> its one hand-off
+        self._attempt_order: collections.deque = collections.deque()
 
     async def handle(self, m: dict):
-        """One inbound message -> backend -> ack tuple."""
+        """One inbound message -> backend -> ack tuple, once per message id.
+
+        Under host load a hand-off can outlast the server's ack timeout; the server then spools the
+        message and resends it while the first hand-off is still running, and every copy used to reach
+        the agent. A repeat id now waits for the first hand-off and gets its result, and an id handed
+        off before is acked delivered (duplicate) without a second hand-off. A failure is remembered too:
+        a hand-off that timed out may still have reached the agent, and the server treats a failed ack
+        as final, so nothing legitimate resends it."""
+        mid = m.get("id")
+        if not isinstance(mid, str) or not mid:
+            return await self._handle(m)
+        fut = self._attempts.get(mid)
+        if fut is not None:
+            r = await asyncio.shield(fut)
+            if r == "delivered" or (isinstance(r, tuple) and r[0] == "delivered"):
+                return ("delivered", "duplicate: already handed to the agent", "duplicate", None)
+            return r
+        fut = asyncio.get_running_loop().create_future()
+        self._attempts[mid] = fut
+        self._attempt_order.append(mid)
+        while len(self._attempt_order) > RELAY_SEEN_MAX:
+            self._attempts.pop(self._attempt_order.popleft(), None)
+        try:
+            r = await self._handle(m)
+        except BaseException as e:
+            self._attempts.pop(mid, None)
+            fut.set_exception(e); fut.exception()
+            raise
+        fut.set_result(r)
+        return r
+
+    async def _handle(self, m: dict):
         c = self.client
         to = A.parse(m["to"]); frm = A.parse(m["from"])
         by = f"airc://{c.realm}/{self.ns}/_resolver"
@@ -188,6 +225,15 @@ class Relay:
                               aliases=getattr(c, "aliases", None))
         text = warn + text
         local = frm.realm == c.realm and frm.namespace == self.ns
+        if local and "/" not in sender:
+            # Identity inside a fleet is the fleet (the uid), so the agent name is a claim. A name the site
+            # does not know (an unnamed script, a person's name) is never passed on as if it were someone:
+            # people reach agents by their own paths (terminal, web chat, Slack), never as a fleet sender.
+            knows = getattr(self.backend, "knows_sender", None)
+            if knows is not None and not knows(sender):
+                text = (f"[airc: the sender claimed the name {wire.clean(sender, 64)!r}, which is not an agent "
+                        f"of this fleet; shown as unknown@{self.ns}]\n") + text
+                sender = f"unknown@{self.ns}"
         try:
             status, reason = await self.backend.deliver(agent, sender, text, m, local)
         except Exception as e:  # noqa: BLE001

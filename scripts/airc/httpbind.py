@@ -575,9 +575,11 @@ class HttpFace:
                 continue
         return False
 
-    def client_address(self, peer: str | None, xff: str | None) -> str | None:
+    def client_address(self, peer: str | None, xff: str | None, strict: bool = False) -> str | None:
         """The client's address: the direct peer, unless that is a trusted proxy (http.trusted_proxies,
-        default loopback), in which case the rightmost X-Forwarded-For entry that is not itself one."""
+        default loopback), in which case the rightmost X-Forwarded-For entry that is not itself one.
+        When a proxy forwarded the request but its chain names no client, the answer is the proxy's own
+        address, or None with strict: an access decision must not take an unknown client for a local one."""
         if not peer or not self._trusted_proxy(peer) or not xff:
             return peer
         import ipaddress
@@ -585,10 +587,10 @@ class HttpFace:
             try:
                 ipaddress.ip_address(hop.strip("[]"))
             except ValueError:
-                return peer                              # a malformed entry: trust nothing further left
+                return None if strict else peer          # a malformed entry: trust nothing further left
             if not self._trusted_proxy(hop):
                 return hop.strip("[]")
-        return peer
+        return None if strict else peer
 
     def cards_cfg(self) -> dict:
         c = self.server.cfg.get("cards")
@@ -790,7 +792,8 @@ class HttpFace:
         if path in ("/admin", "/admin.json", "/admin/action"):
             # the operator's status page: links, their use, passports, the policy. Internal networks only (admin.networks).
             pn = writer.get_extra_info("peername")
-            who = self.client_address(pn[0] if isinstance(pn, tuple) and pn else None, headers.get("x-forwarded-for"))
+            who = self.client_address(pn[0] if isinstance(pn, tuple) and pn else None, headers.get("x-forwarded-for"),
+                                      strict=True)
             if not self.admin_allowed(who):
                 raise HttpError(404, "not found")
             from . import adminpage

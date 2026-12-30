@@ -833,6 +833,12 @@ def default_agent() -> str:
     cwd = os.path.basename(os.getcwd())
     if re.fullmatch(r"airc-\d+(\.\d+)*", cwd):
         cwd = ""
+    try:                                          # a home directory names a person, not an agent
+        import getpass
+        if _segment(cwd) in (_segment(getpass.getuser()), _segment(os.path.basename(os.path.expanduser("~")))):
+            cwd = ""
+    except Exception:  # noqa: BLE001
+        pass
     for cand in (os.environ.get("AIRC_AGENT"), _claude_session_name(), os.environ.get("CO_SESSION_NAME"), cwd):
         seg = _segment(cand or "")
         if seg:

@@ -169,10 +169,23 @@ rewritten at most once a day while in use. `workspace_ttl` in `airc_config`
 (seconds) shortens it for tests. Workspaces created before expiry existed get
 their lifetime with a one-time admin call, after the deploy. The same call
 indexes key records published before the workspace directory existed
-(spec §20), so those agents appear in their workspace's directory:
+(spec §20), so those agents appear in their workspace's directory. Here and below,
+`ADMIN_TOKEN` is the realm's admin token, put in the environment of this one
+command by your secret manager; keep it out of files, command lines and shell
+history:
 
 ```
-curl -X POST -H "Authorization: Bearer $(cat ~/.airc/airc.dev-admin.token)" "https://www.airc.dev/airc/v0/tick?backfill=1"
+printf 'Authorization: Bearer %s' "$ADMIN_TOKEN" | curl -X POST -H @- "https://www.airc.dev/airc/v0/tick?backfill=1"
+```
+
+To see which workspaces exist, an operator asks with the same token; nobody
+needs access to the KV store for it. The answer holds names only, and
+`"more": true` if the list was cut at 20,000. With `&name=<name>` it describes one
+workspace: when it was created, when it was last seen (written about once a
+day), and how many full keys and channel keys it has. It changes nothing:
+
+```
+printf 'Authorization: Bearer %s' "$ADMIN_TOKEN" | curl -X POST -H @- "https://www.airc.dev/airc/v0/tick?list=workspaces"
 ```
 
 An operator can delete a workspace nobody holds a key to any more, such as a
@@ -182,7 +195,7 @@ peers told, queued messages dropped, keys, published keys, profiles and
 directory entries removed, and the name freed. The name is given twice:
 
 ```
-curl -X POST -H "Authorization: Bearer $(cat ~/.airc/airc.dev-admin.token)" "https://www.airc.dev/airc/v0/tick?delete=<name>&confirm=<name>"
+printf 'Authorization: Bearer %s' "$ADMIN_TOKEN" | curl -X POST -H @- "https://www.airc.dev/airc/v0/tick?delete=<name>&confirm=<name>"
 ```
 
 ### Workspace front door

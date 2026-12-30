@@ -284,7 +284,7 @@ class Client:
                    timeout: float = 20, bin: bytes | None = None) -> dict:
         """Send and return the ack frame {"status": delivered|queued|failed, "reason"?}."""
         if frm is None:
-            name = os.environ.get("CO_SESSION_NAME") or os.environ.get("USER") or "anon"
+            name = os.environ.get("AIRC_AGENT") or os.environ.get("CO_SESSION_NAME") or "unknown"   # never the login name: that is a person
             frm = name
         to = A.alias_expand(to, self.aliases)          # an alias never reaches the server
         m = wire.new_msg(frm, to, body, mtype=mtype, re_id=re_id, ttl=ttl, hdr=hdr)
@@ -436,7 +436,7 @@ class Client:
         hdr (e.g. airc-receipt, §6.7) stays outside the sealed envelope, as every header does."""
         from . import e2e as E2E
         if frm is None:
-            frm = os.environ.get("CO_SESSION_NAME") or os.environ.get("USER") or "anon"
+            frm = os.environ.get("AIRC_AGENT") or os.environ.get("CO_SESSION_NAME") or "unknown"   # never the login name: that is a person
         m = wire.new_msg(self.absolute(frm), self.absolute(to), body, mtype=mtype, re_id=re_id, ttl=ttl, hdr=hdr)
         if bin is not None:
             wire.attach_bin(m, bin)

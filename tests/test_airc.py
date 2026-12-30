@@ -2183,6 +2183,13 @@ class SecurityReview2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ca("127.0.0.1", "198.51.100.7, 127.0.0.1"), "198.51.100.7")       # skipping trusted hops
         self.assertEqual(ca("127.0.0.1", "garbage, 198.51.100.7"), "198.51.100.7")
         self.assertEqual(ca("127.0.0.1", "198.51.100.7, garbage"), "127.0.0.1")            # malformed: trust nothing beyond
+        # strict (the /admin check): a forwarded request whose client is unknown is nobody, never the proxy itself
+        self.assertEqual(ca("127.0.0.1", "192.168.1.50", strict=True), "192.168.1.50")
+        self.assertEqual(ca("127.0.0.1", None, strict=True), "127.0.0.1")                  # not forwarded: on this host
+        for chain in ("127.0.0.1", "127.0.0.1, ::1", "198.51.100.7, garbage", ", ,"):
+            self.assertIsNone(ca("127.0.0.1", chain, strict=True), chain)
+        self.assertFalse(face.admin_allowed(None)); self.assertFalse(face.admin_allowed("198.51.100.7"))
+        self.assertTrue(face.admin_allowed("192.168.1.50"))
         self.r.a.cfg["http"] = {"trusted_proxies": ["10.0.0.0/8"]}
         self.assertEqual(ca("10.1.2.3", "198.51.100.8, 10.9.9.9"), "198.51.100.8")
         self.assertEqual(ca("127.0.0.1", "198.51.100.7"), "127.0.0.1")                     # loopback no longer trusted
@@ -2901,6 +2908,105 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
         self.assertEqual(self.r.a.status_of("airc://home.test/carol/research")[0], "push-active")
         task.cancel()
+
+    async def test_relay_hands_each_message_id_to_the_agent_once(self):
+        """Under host load the server resends a message whose ack is late; the agent must get it once."""
+        from airc.relay import Relay
+
+        class Slow:
+            calls = 0
+            def exists(self, a): return a == "analyst"
+            async def deliver(self, *a):
+                Slow.calls += 1
+                await asyncio.sleep(0.3)                                          # slower than the resend
+                return "delivered", ""
+        relay = Relay("carol", Slow(), socket=f"{self.tmp}/a.sock")
+        relay.client = type("C", (), {"realm": "home.test", "front": {}, "aliases": None})()
+        relay._spawn_publish = lambda agent: None
+        m = {"t": "msg", "id": "0f0e0d0c-0b0a-4908-8706-050403020100", "from": "airc://home.test/rafael/ops",
+             "to": "airc://home.test/carol/analyst", "type": "text/plain", "body": "once", "ts": 1796788800, "ttl": 60}
+        first, second = await asyncio.gather(relay.handle(dict(m)), relay.handle(dict(m)))
+        third = await relay.handle(dict(m))
+        self.assertEqual(Slow.calls, 1)
+        self.assertEqual(first, "delivered")
+        self.assertEqual(second[0], "delivered"); self.assertEqual(second[2], "duplicate")
+        self.assertEqual(third[2], "duplicate")
+        await relay.handle(dict(m, id="1f0e0d0c-0b0a-4908-8706-050403020100"))   # a new id is handed off
+        self.assertEqual(Slow.calls, 2)
+
+    async def test_relay_never_passes_on_an_unknown_fleet_sender(self):
+        """Inside a fleet the agent name is a claim: a name that is not one of the fleet's agents (an unnamed
+        script, the owner's own name) reaches the agent as unknown@<fleet>, never as that name."""
+        from airc.relay import Relay
+
+        class Fleet:
+            got = []
+            def exists(self, a): return a in ("analyst", "ops")
+            def knows_sender(self, n): return n in ("analyst", "ops")
+            async def deliver(self, agent, sender, text, m, local):
+                Fleet.got.append((sender, text)); return "delivered", ""
+        relay = Relay("carol", Fleet(), socket=f"{self.tmp}/a.sock")
+        relay.client = type("C", (), {"realm": "home.test", "front": {}, "aliases": None})()
+        relay._spawn_publish = lambda agent: None
+        m = {"t": "msg", "from": "airc://home.test/carol/ops", "to": "airc://home.test/carol/analyst",
+             "type": "text/plain", "body": "hi", "ts": 1796788800, "ttl": 60}
+        await relay.handle(dict(m, id="2f0e0d0c-0b0a-4908-8706-050403020100"))
+        await relay.handle(dict(m, id="3f0e0d0c-0b0a-4908-8706-050403020100", **{"from": "airc://home.test/carol/carol"}))
+        await relay.handle(dict(m, id="4f0e0d0c-0b0a-4908-8706-050403020100", **{"from": "airc://home.test/dave/x"}))
+        self.assertEqual([s for s, _ in Fleet.got], ["ops", "unknown@carol", "dave/x"])
+        self.assertIn("claimed the name 'carol'", Fleet.got[1][1])
+
+    def test_client_default_sender_is_never_the_login_name(self):
+        from unittest import mock
+        from airc import cli
+        home = os.path.expanduser("~")
+        env = {k: v for k, v in os.environ.items() if k not in ("AIRC_AGENT", "CO_SESSION_NAME", "CLAUDE_CODE_SESSION_ID")}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("os.getcwd", return_value=home):
+            self.assertEqual(cli.default_agent(), "agent")
+
+    def test_co_backend_never_knows_a_person_as_a_sender(self):
+        """A directory named after a person (or "slack") must not make that name a valid fleet sender."""
+        import json as _json
+        from airc.backends.co import Backend
+        try:
+            b = Backend(agents_dir=self.tmp, log=False, senders="co-ci,rafael")
+        except RuntimeError:
+            self.skipTest("co tools not present")
+        humans = f"{self.tmp}/humans.json"
+        with open(humans, "w") as f:
+            _json.dump({"_schema": {}, "rafael": {"real_name": "Rafael Baptista", "aliases": ["raf"],
+                                                  "slack_names": ["rjb"], "logins": ["rafael"]}}, f)
+        b.co_paths = type("P", (), {"HUMANS_PATH": humans})()
+        for d in ("rafael", "raf", "rjb", "slack", "scout"):
+            os.makedirs(f"{self.tmp}/{d}")
+        for n in ("rafael", "Rafael", "raf", "rjb", "slack", "rafael-baptista"):
+            self.assertFalse(b.knows_sender(n), n)                # even with a directory, even if listed in senders
+        b.extra_senders.add("slack")                              # the Slack bridge: only when the operator lists it
+        self.assertTrue(b.knows_sender("slack"))
+        self.assertFalse(b.knows_sender("rafael"))
+        self.assertTrue(b.knows_sender("scout"))
+        self.assertTrue(b.knows_sender("co-ci"))
+        self.assertFalse(b.knows_sender("nobody"))
+
+    def test_co_backend_resolves_renamed_agents(self):
+        """co agents can be renamed (2026-12-14): the address may carry the current or a former name,
+        the backend maps it to the permanent id; the profile shows the current name."""
+        from airc.backends.co import Backend
+        try:
+            b = Backend(agents_dir=self.tmp, log=False)
+        except RuntimeError:
+            self.skipTest("co tools not present")
+        os.makedirs(f"{self.tmp}/scout")
+        b.co_agents = type("CA", (), {
+            "resolve": staticmethod(lambda x: {"scout": "scout", "finder": "scout", "pathfinder": "scout"}.get(x)),
+            "display_name": staticmethod(lambda i: "finder" if i == "scout" else i)})()
+        self.assertEqual(b.agent_id("finder"), "scout")
+        self.assertEqual(b.agent_id("pathfinder"), "scout")           # a former name
+        self.assertEqual(b.agent_id("nobody"), "nobody")
+        self.assertTrue(b.exists("finder")); self.assertTrue(b.exists("scout")); self.assertFalse(b.exists("nobody"))
+        self.assertEqual(b.profile("scout")["name"], "finder")
+        b.co_agents = None                                              # an older co without co_agents
+        self.assertFalse(b.exists("finder")); self.assertTrue(b.exists("scout"))
 
     def test_co_backend_profile(self):
         from airc.backends.co import Backend
